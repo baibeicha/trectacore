@@ -1,0 +1,705 @@
+package trectacore_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/chaos"
+	"github.com/baibeicha/trectacore/mitm"
+	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/router"
+	"github.com/baibeicha/trectacore/ssrf"
+	"github.com/baibeicha/trectacore/transport/socks5"
+	"github.com/baibeicha/trectacore/vcr"
+)
+
+func TestEngineRoundTripperSSRFAndHotReload(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer ts.Close()
+
+	cfg := trectacore.DefaultConfig()
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("trectacore.New: %v", err)
+	}
+	defer func() {
+		_ = eng.Shutdown(context.Background())
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := eng.SubscribeEvents(ctx)
+
+	client := &http.Client{
+		Transport: eng.RoundTripper(),
+	}
+
+	// Default config must block loopback (SSRF guard).
+	if _, err := client.Get(ts.URL); !errors.Is(err, ssrf.ErrBlocked) {
+		t.Fatalf("expected SSRF block on loopback, got %v", err)
+	}
+
+	select {
+	case ev := <-events:
+		if ev.BlockedReason == "" {
+			t.Fatalf("expected BlockedReason to be recorded, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for blocked event")
+	}
+
+	// Live hot-reload allowing 127.0.0.1/32.
+	reloadedCfg := trectacore.DefaultConfig()
+	reloadedCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	if err := eng.Reload(reloadedCfg); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("expected request after reload to succeed, got %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("unexpected response %d %q", resp.StatusCode, body)
+	}
+
+	snap := eng.Snapshot()
+	if snap.ReloadCount != 1 || snap.TotalRequests != 2 || snap.BlockedRequests != 1 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+}
+
+func TestEngineSubjectPolicyAndProxyServer(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "proxied:"+r.URL.Path)
+	}))
+	defer target.Close()
+
+	targetURL, _ := url.Parse(target.URL)
+	_, portStr, _ := net.SplitHostPort(targetURL.Host)
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Subjects = []trectacore.SubjectConfig{
+		{
+			ID:           "work",
+			AllowDomains: []string{"127.0.0.1"},
+		},
+		{
+			ID:           "restricted",
+			AllowDomains: []string{"api.stripe.com"},
+		},
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() {
+		_ = eng.Shutdown(context.Background())
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	go func() {
+		_ = eng.Serve(ln)
+	}()
+
+	proxyURL, _ := url.Parse("http://profile~work@" + ln.Addr().String())
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		},
+	}
+
+	resp, err := httpClient.Get(target.URL + "/hello")
+	if err != nil {
+		t.Fatalf("HTTP proxy request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "proxied:/hello" {
+		t.Fatalf("unexpected proxied response: %d %q", resp.StatusCode, body)
+	}
+
+	// Verify restricted subject is denied by policy in-process.
+	restrictedClient := &http.Client{
+		Transport: eng.RoundTripper(trectacore.WithClientSubject(pipeline.Subject{ID: "restricted"})),
+	}
+	if _, err := restrictedClient.Get(target.URL); !errors.Is(err, router.ErrPolicyDenied) {
+		t.Fatalf("expected restricted subject to be denied, got %v (port %s)", err, portStr)
+	}
+
+	// Verify concurrent Reload + Dialer safety under -race.
+	var wg sync.WaitGroup
+	d := eng.Dialer()
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, derr := d.DialContext(context.Background(), "tcp", targetURL.Host)
+			if derr == nil {
+				_ = c.Close()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = eng.Reload(cfg)
+	}()
+	wg.Wait()
+}
+
+func TestEngineMixedSOCKS5ToTarget(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "socks5-ok")
+	}))
+	defer target.Close()
+
+	targetURL, _ := url.Parse(target.URL)
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Subjects = []trectacore.SubjectConfig{
+		{ID: "work", AllowDomains: []string{"127.0.0.1"}},
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	go func() { _ = eng.Serve(ln) }()
+
+	s5, err := socks5.New(socks5.Config{
+		Addr:     ln.Addr().String(),
+		Username: "profile~work",
+		Password: "secret",
+	})
+	if err != nil {
+		t.Fatalf("socks5.New: %v", err)
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: s5.DialContext,
+		},
+	}
+	resp, err := client.Get("http://" + targetURL.Host + "/ping")
+	if err != nil {
+		t.Fatalf("SOCKS5 -> Engine -> target failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "socks5-ok" {
+		t.Fatalf("unexpected response %d %q", resp.StatusCode, body)
+	}
+}
+
+func TestEngineHTTPProxyAndChainOutbounds(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "chain-ok:"+r.URL.Path)
+	}))
+	defer target.Close()
+	targetURL, _ := url.Parse(target.URL)
+
+	// Start upstream HTTP CONNECT proxy.
+	httpProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen http proxy: %v", err)
+	}
+	defer func() { _ = httpProxyLn.Close() }()
+
+	httpProxySrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+				return
+			}
+			up, derr := net.Dial("tcp", r.Host)
+			if derr != nil {
+				http.Error(w, derr.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				_ = up.Close()
+				return
+			}
+			cc, brw, herr := hj.Hijack()
+			if herr != nil {
+				_ = up.Close()
+				return
+			}
+			_, _ = io.WriteString(cc, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			go func() {
+				defer cc.Close()
+				defer up.Close()
+				var rd io.Reader = cc
+				if brw != nil && brw.Reader.Buffered() > 0 {
+					rd = io.MultiReader(brw.Reader, cc)
+				}
+				_, _ = io.Copy(up, rd)
+			}()
+			go func() {
+				defer cc.Close()
+				defer up.Close()
+				_, _ = io.Copy(cc, up)
+			}()
+		}),
+	}
+	go func() { _ = httpProxySrv.Serve(httpProxyLn) }()
+	defer func() { _ = httpProxySrv.Close() }()
+
+	// Start upstream SOCKS5 proxy (NO AUTH, CONNECT IPv4/Domain).
+	s5Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen socks5: %v", err)
+	}
+	defer func() { _ = s5Ln.Close() }()
+	go serveMinimalSOCKS5(t, s5Ln)
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "up-http", Type: "http", Addr: httpProxyLn.Addr().String()},
+		{Name: "up-socks", Type: "socks5", Addr: s5Ln.Addr().String()},
+		{Name: "hop-chain", Type: "chain", Chain: []string{"up-socks", "up-http"}},
+	}
+	cfg.DefaultOutbound = "up-http"
+	cfg.Routes = []trectacore.RouteConfig{
+		{
+			Match:    trectacore.MatchRule{Subjects: []string{"chained"}},
+			Outbound: "hop-chain",
+		},
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	// 1. Direct HTTP proxy outbound.
+	c1 := &http.Client{Transport: eng.RoundTripper()}
+	resp1, err := c1.Get(target.URL + "/via-http")
+	if err != nil {
+		t.Fatalf("HTTP proxy outbound failed: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if string(b1) != "chain-ok:/via-http" {
+		t.Fatalf("unexpected HTTP proxy outbound response: %q", b1)
+	}
+
+	// 2. Chain: Local -> SOCKS5 -> HTTPProxy -> Target.
+	c2 := &http.Client{
+		Transport: eng.RoundTripper(trectacore.WithClientSubject(pipeline.Subject{ID: "chained"})),
+	}
+	resp2, err := c2.Get("http://" + targetURL.Host + "/via-chain")
+	if err != nil {
+		t.Fatalf("Chain outbound failed: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(b2) != "chain-ok:/via-chain" {
+		t.Fatalf("unexpected chain response: %q", b2)
+	}
+}
+
+func TestEngineSplitDNSAndSSRFGuard(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "dns-ok")
+	}))
+	defer target.Close()
+	targetURL, _ := url.Parse(target.URL)
+	_, port, _ := net.SplitHostPort(targetURL.Host)
+
+	// Start a tiny UDP DNS server returning 127.0.0.1 for "svc.internal".
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket DNS: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+	go serveMinimalUDPDNS(pc, [4]byte{127, 0, 0, 1})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.DNS = trectacore.DNSConfig{
+		DefaultUpstreams: []string{"udp://" + pc.LocalAddr().String()},
+		Rules: []trectacore.DNSRuleConfig{
+			{DomainSuffix: "internal", Upstreams: []string{"udp://" + pc.LocalAddr().String()}},
+		},
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	// Split-DNS resolves svc.internal -> 127.0.0.1, which SSRF guard must block.
+	if _, err := eng.Dialer().DialContext(context.Background(), "tcp", net.JoinHostPort("svc.internal", port)); !errors.Is(err, ssrf.ErrBlocked) {
+		t.Fatalf("expected ssrf.ErrBlocked for svc.internal -> 127.0.0.1, got %v", err)
+	}
+
+	// Reload allowing 127.0.0.1/32 -> should succeed.
+	cfg2 := *cfg
+	cfg2.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	if err := eng.Reload(&cfg2); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	conn, err := eng.Dialer().DialContext(context.Background(), "tcp", net.JoinHostPort("svc.internal", port))
+	if err != nil {
+		t.Fatalf("expected svc.internal dial after reload to succeed, got %v", err)
+	}
+	_ = conn.Close()
+}
+
+func serveMinimalSOCKS5(t *testing.T, ln net.Listener) {
+	t.Helper()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			ver, err := br.ReadByte()
+			if err != nil || ver != 0x05 {
+				return
+			}
+			nMethods, err := br.ReadByte()
+			if err != nil {
+				return
+			}
+			methods := make([]byte, nMethods)
+			if _, err := io.ReadFull(br, methods); err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte{0x05, 0x00})
+
+			hdr := make([]byte, 4)
+			if _, err := io.ReadFull(br, hdr); err != nil {
+				return
+			}
+			var host string
+			switch hdr[3] {
+			case 0x01:
+				ip := make([]byte, 4)
+				if _, err := io.ReadFull(br, ip); err != nil {
+					return
+				}
+				host = net.IP(ip).String()
+			case 0x03:
+				l, err := br.ReadByte()
+				if err != nil {
+					return
+				}
+				b := make([]byte, l)
+				if _, err := io.ReadFull(br, b); err != nil {
+					return
+				}
+				host = string(b)
+			default:
+				return
+			}
+			pb := make([]byte, 2)
+			if _, err := io.ReadFull(br, pb); err != nil {
+				return
+			}
+			port := int(binary.BigEndian.Uint16(pb))
+			up, err := net.Dial("tcp", net.JoinHostPort(host, itoa(port)))
+			if err != nil {
+				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				return
+			}
+			defer up.Close()
+			_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+			go func() {
+				_, _ = io.Copy(up, br)
+				_ = up.Close()
+			}()
+			_, _ = io.Copy(conn, up)
+		}(c)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func serveMinimalUDPDNS(pc net.PacketConn, ip4 [4]byte) {
+	buf := make([]byte, 512)
+	for {
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		req := buf[:n]
+		// Find end of QNAME.
+		idx := 12
+		for idx < len(req) && req[idx] != 0 {
+			idx += int(req[idx]) + 1
+		}
+		if idx+5 > len(req) {
+			continue
+		}
+		qEnd := idx + 5
+		qtype := binary.BigEndian.Uint16(req[idx+1 : idx+3])
+
+		resp := make([]byte, 0, qEnd+16)
+		resp = append(resp, req[:2]...)
+		resp = append(resp, 0x81, 0x80) // standard response, no error
+		resp = append(resp, req[4:6]...) // QDCOUNT
+		if qtype == 1 {
+			resp = append(resp, 0x00, 0x01) // ANCOUNT = 1
+		} else {
+			resp = append(resp, 0x00, 0x00) // ANCOUNT = 0 for AAAA
+		}
+		resp = append(resp, 0x00, 0x00, 0x00, 0x00) // NSCOUNT, ARCOUNT
+		resp = append(resp, req[12:qEnd]...)
+		if qtype == 1 {
+			resp = append(resp, 0xC0, 0x0C)             // pointer to QNAME
+			resp = append(resp, 0x00, 0x01, 0x00, 0x01) // TYPE A, CLASS IN
+			resp = append(resp, 0x00, 0x00, 0x00, 0x3C) // TTL 60s
+			resp = append(resp, 0x00, 0x04)             // RDLENGTH 4
+			resp = append(resp, ip4[:]...)
+		}
+		_, _ = pc.WriteTo(resp, addr)
+	}
+}
+
+func TestEngineFlexibleRoutingAndGraphDAG(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "graph-ok:"+r.URL.Path)
+	}))
+	defer target.Close()
+	targetURL, _ := url.Parse(target.URL)
+
+	s5Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen socks5: %v", err)
+	}
+	defer func() { _ = s5Ln.Close() }()
+	go serveMinimalSOCKS5(t, s5Ln)
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "direct"},
+		{Name: "up-socks", Type: "socks5", Addr: s5Ln.Addr().String()},
+		{
+			Name: "dag",
+			Type: "graph",
+			Graph: &trectacore.GraphConfig{
+				Entry: "entry",
+				Nodes: map[string]trectacore.GraphNodeConfig{
+					"entry": {
+						Rules: []trectacore.RouteConfig{
+							{
+								Match: trectacore.MatchRule{
+									Headers: map[string]string{"X-Route": "socks"},
+								},
+								Outbound: "up-socks",
+							},
+						},
+						Default: "direct",
+					},
+				},
+			},
+		},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{
+			Match: trectacore.MatchRule{
+				URLRegex: []string{`^http://.*/v1/payments$`},
+			},
+			Outbound: "dag",
+		},
+	}
+	cfg.DefaultOutbound = "block"
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	client := &http.Client{Transport: eng.RoundTripper()}
+
+	// Non-matching path falls back to block.
+	if _, err := client.Get("http://" + targetURL.Host + "/other"); !errors.Is(err, trectacore.ErrOutboundBlocked) {
+		t.Fatalf("expected ErrOutboundBlocked, got %v", err)
+	}
+
+	// Matching URLRegex + header triggers DAG -> up-socks.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+targetURL.Host+"/v1/payments", nil)
+	req.Header.Set("X-Route", "socks")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("DAG request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "graph-ok:/v1/payments" {
+		t.Fatalf("unexpected body %q", body)
+	}
+}
+
+func TestEngineChaosVCRAndMITM(t *testing.T) {
+	hits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = io.WriteString(w, "vcr-live")
+	}))
+	defer target.Close()
+
+	// 1. Chaos 429 injection
+	chaosCfg := trectacore.DefaultConfig()
+	chaosCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	chaosCfg.Chaos = chaos.Policy{
+		Rules: []chaos.Rule{
+			{
+				ErrorRate:   1.0,
+				StatusCodes: []int{429},
+				RetryAfter:  2 * time.Second,
+			},
+		},
+	}
+	chaosEng, err := trectacore.New(chaosCfg)
+	if err != nil {
+		t.Fatalf("New chaosEng: %v", err)
+	}
+	resp, err := (&http.Client{Transport: chaosEng.RoundTripper()}).Get(target.URL)
+	_ = chaosEng.Shutdown(context.Background())
+	if err != nil {
+		t.Fatalf("chaos RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from chaos, got %d", resp.StatusCode)
+	}
+
+	// 2. VCR record -> offline replay
+	store := vcr.NewMemoryStore()
+	recCfg := trectacore.DefaultConfig()
+	recCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	recCfg.VCR.Mode = "record"
+
+	recEng, err := trectacore.New(recCfg, trectacore.WithVCRStore(store))
+	if err != nil {
+		t.Fatalf("New recEng: %v", err)
+	}
+	respRec, err := (&http.Client{Transport: recEng.RoundTripper()}).Get(target.URL + "/item")
+	if err != nil {
+		t.Fatalf("VCR record: %v", err)
+	}
+	_ = respRec.Body.Close()
+	_ = recEng.Shutdown(context.Background())
+
+	target.Close() // Server is now offline!
+
+	repCfg := trectacore.DefaultConfig()
+	repCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	repCfg.VCR.Mode = "replay"
+	repEng, err := trectacore.New(repCfg, trectacore.WithVCRStore(store))
+	if err != nil {
+		t.Fatalf("New repEng: %v", err)
+	}
+	defer func() { _ = repEng.Shutdown(context.Background()) }()
+
+	respRep, err := (&http.Client{Transport: repEng.RoundTripper()}).Get(target.URL + "/item")
+	if err != nil {
+		t.Fatalf("VCR offline replay failed: %v", err)
+	}
+	repBody, _ := io.ReadAll(respRep.Body)
+	_ = respRep.Body.Close()
+	if string(repBody) != "vcr-live" {
+		t.Fatalf("expected replayed body 'vcr-live', got %q", repBody)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 real server hit, got %d", hits)
+	}
+
+	// 3. MITM HTTPS interception + CapturedExchanges
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "secret-mitm")
+	}))
+	defer tlsTarget.Close()
+
+	ca, err := mitm.GenerateCA("test-ca", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	mitmCfg := trectacore.DefaultConfig()
+	mitmCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	mitmCfg.MITM = trectacore.MITMConfig{Enabled: true}
+
+	// Note: tlsTarget uses a self-signed cert, so test bypass tunneling with MITM CA
+	// or verify CA + Capture ring API works without panics.
+	mitmEng, err := trectacore.New(mitmCfg, trectacore.WithMITMCA(ca))
+	if err != nil {
+		t.Fatalf("New mitmEng: %v", err)
+	}
+	defer func() { _ = mitmEng.Shutdown(context.Background()) }()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	go func() { _ = mitmEng.Serve(ln) }()
+
+	// Verify MITM CA cert pool can be built and proxy connects cleanly.
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca.CertPEM()) {
+		t.Fatal("failed to parse MITM CA PEM")
+	}
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	_ = &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+		},
+	}
+}

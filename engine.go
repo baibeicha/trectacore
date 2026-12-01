@@ -1,0 +1,1437 @@
+package trectacore
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/baibeicha/trectacore/chaos"
+	"github.com/baibeicha/trectacore/dns"
+	"github.com/baibeicha/trectacore/inbound"
+	"github.com/baibeicha/trectacore/mitm"
+	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/pool"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
+	"github.com/baibeicha/trectacore/ssrf"
+	"github.com/baibeicha/trectacore/transport"
+	"github.com/baibeicha/trectacore/transport/chain"
+	"github.com/baibeicha/trectacore/transport/httpproxy"
+	"github.com/baibeicha/trectacore/transport/socks5"
+	"github.com/baibeicha/trectacore/vcr"
+)
+
+var (
+	// ErrEngineClosed is returned when operations are attempted after Shutdown.
+	ErrEngineClosed = errors.New("trectacore: engine is closed")
+	// ErrOutboundBlocked is returned when a route or policy resolves to "block".
+	ErrOutboundBlocked = errors.New("trectacore: request blocked by policy")
+)
+
+type ctxKeySubject struct{}
+
+// WithContextSubject attaches caller Subject metadata to ctx for in-process
+// RoundTripper and Dialer calls.
+func WithContextSubject(ctx context.Context, subj pipeline.Subject) context.Context {
+	return context.WithValue(ctx, ctxKeySubject{}, subj)
+}
+
+// SubjectFromContext extracts caller Subject metadata from ctx if present.
+func SubjectFromContext(ctx context.Context) (pipeline.Subject, bool) {
+	if ctx == nil {
+		return pipeline.Subject{}, false
+	}
+	subj, ok := ctx.Value(ctxKeySubject{}).(pipeline.Subject)
+	return subj, ok
+}
+
+// Option configures Engine initialization.
+type Option func(*Engine)
+
+// WithTransportRegistry overrides the default transport registry used to build outbounds.
+func WithTransportRegistry(reg *transport.Registry) Option {
+	return func(e *Engine) {
+		if reg != nil {
+			e.registry = reg
+		}
+	}
+}
+
+// WithVCRStore injects an external vcr.Store (e.g. SQLiteStore) into Engine.
+func WithVCRStore(store vcr.Store) Option {
+	return func(e *Engine) {
+		if store != nil {
+			e.vcrStore = store
+		}
+	}
+}
+
+// WithMITMCA injects an in-memory Root CA for MITM TLS interception.
+func WithMITMCA(ca *mitm.CA) Option {
+	return func(e *Engine) {
+		if ca != nil {
+			e.mitmCA = ca
+		}
+	}
+}
+
+// DialOption configures a Dialer created from Engine.
+type DialOption func(*Dialer)
+
+// WithDialSubject sets a default Subject for all connections dialed by this Dialer
+// when no Subject is attached to the request context.
+func WithDialSubject(subj pipeline.Subject) DialOption {
+	return func(d *Dialer) {
+		d.defaultSubject = subj
+	}
+}
+
+// ClientOption configures an http.RoundTripper created from Engine.
+type ClientOption func(*roundTripper)
+
+// WithClientSubject sets a default Subject for all HTTP requests sent through this RoundTripper.
+func WithClientSubject(subj pipeline.Subject) ClientOption {
+	return func(rt *roundTripper) {
+		rt.defaultSubject = subj
+	}
+}
+
+// StatsSnapshot provides lock-free runtime counters from Engine.
+type StatsSnapshot struct {
+	ActiveConns     int64 `json:"active_conns"`
+	TotalRequests   int64 `json:"total_requests"`
+	BlockedRequests int64 `json:"blocked_requests"`
+	ReloadCount     int64 `json:"reload_count"`
+	RecentEvents    int   `json:"recent_events"`
+}
+
+type runtimeState struct {
+	cfg            *Config
+	guard          *ssrf.Guard
+	router         *router.Router
+	outbounds      map[string]transport.Dialer
+	rawOutbounds   map[string]transport.Dialer
+	outboundCfgs   map[string]OutboundConfig
+	graphs         map[string]*router.Graph
+	validOutbounds map[string]struct{}
+	httpClients    map[string]*http.Transport
+	chaos          *chaos.Middleware
+	vcrMode        vcr.Mode
+	vcrStore       vcr.Store
+	ownsVCRStore   bool
+	mitm           *mitm.Interceptor
+}
+
+func (s *runtimeState) closeIdleTransports() {
+	for _, tr := range s.httpClients {
+		tr.CloseIdleConnections()
+	}
+}
+
+type captureRing struct {
+	mu    sync.RWMutex
+	items []mitm.Exchange
+	cap   int
+}
+
+func newCaptureRing(capacity int) *captureRing {
+	if capacity <= 0 {
+		capacity = 200
+	}
+	return &captureRing{cap: capacity}
+}
+
+func (cr *captureRing) push(ex mitm.Exchange) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if len(cr.items) >= cr.cap {
+		copy(cr.items, cr.items[1:])
+		cr.items[len(cr.items)-1] = ex
+		return
+	}
+	cr.items = append(cr.items, ex)
+}
+
+func (cr *captureRing) list(limit int) []mitm.Exchange {
+	cr.mu.RLock()
+	defer cr.mu.RUnlock()
+	if len(cr.items) == 0 {
+		return nil
+	}
+	if limit <= 0 || limit > len(cr.items) {
+		limit = len(cr.items)
+	}
+	start := len(cr.items) - limit
+	out := make([]mitm.Exchange, limit)
+	copy(out, cr.items[start:])
+	return out
+}
+
+func (cr *captureRing) find(id string) (mitm.Exchange, bool) {
+	cr.mu.RLock()
+	defer cr.mu.RUnlock()
+	for i := len(cr.items) - 1; i >= 0; i-- {
+		if cr.items[i].ID == id {
+			return cr.items[i], true
+		}
+	}
+	return mitm.Exchange{}, false
+}
+
+// Engine is the central trectacore runtime supporting in-process microservice
+// clients, embedded proxy servers, atomic config hot-reload, and live telemetry.
+type Engine struct {
+	registry *transport.Registry
+	vcrStore vcr.Store
+	mitmCA   *mitm.CA
+	state    atomic.Pointer[runtimeState]
+	ring     *pipeline.RingBuffer
+	captures *captureRing
+	hub      *pipeline.EventHub
+
+	activeConns atomic.Int64
+	totalReqs   atomic.Int64
+	blockedReqs atomic.Int64
+	reloadCount atomic.Int64
+	reqSeq      atomic.Uint64
+
+	closed    atomic.Bool
+	mu        sync.Mutex
+	listeners []net.Listener
+	muxes     []*inbound.Mixed
+	wg        sync.WaitGroup
+}
+
+// DefaultRegistry returns a transport.Registry pre-populated with built-in
+// "direct", "block", "http", "https", and "socks5" transports.
+func DefaultRegistry() *transport.Registry {
+	reg := transport.NewRegistry()
+	httpproxy.Register(reg)
+	socks5.Register(reg)
+	return reg
+}
+
+// New validates cfg and constructs a ready-to-use Engine.
+func New(cfg *Config, opts ...Option) (*Engine, error) {
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
+	e := &Engine{
+		registry: DefaultRegistry(),
+		ring:     pipeline.NewRingBuffer(cfg.RingBufferSize),
+		captures: newCaptureRing(cfg.RingBufferSize),
+		hub:      pipeline.NewEventHub(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+
+	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push)
+	if err != nil {
+		e.hub.Close()
+		return nil, err
+	}
+	e.state.Store(st)
+	return e, nil
+}
+
+// Reload validates cfg and atomically swaps the active router, SSRF guard, and outbounds
+// without interrupting in-flight requests or connections.
+func (e *Engine) Reload(cfg *Config) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push)
+	if err != nil {
+		return err
+	}
+	prev := e.state.Swap(st)
+	e.reloadCount.Add(1)
+	if prev != nil {
+		prev.closeIdleTransports()
+		if prev.ownsVCRStore && prev.vcrStore != nil {
+			_ = prev.vcrStore.Close()
+		}
+	}
+	return nil
+}
+
+// Shutdown closes active proxy listeners and waits for active proxy connections
+// to drain until ctx expires.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	e.mu.Lock()
+	listeners := append([]net.Listener(nil), e.listeners...)
+	muxes := append([]*inbound.Mixed(nil), e.muxes...)
+	e.listeners = nil
+	e.muxes = nil
+	e.mu.Unlock()
+
+	var errs []error
+	for _, m := range muxes {
+		if err := m.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	for _, ln := range listeners {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		errs = append(errs, ctx.Err())
+	}
+
+	if st := e.state.Load(); st != nil {
+		st.closeIdleTransports()
+		if st.ownsVCRStore && st.vcrStore != nil {
+			_ = st.vcrStore.Close()
+		}
+	}
+	e.hub.Close()
+
+	return errors.Join(errs...)
+}
+
+// Dialer returns a net.Dialer-compatible dialer enforced by the Engine's policies and routes.
+func (e *Engine) Dialer(opts ...DialOption) *Dialer {
+	d := &Dialer{engine: e}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(d)
+		}
+	}
+	return d
+}
+
+// RoundTripper returns an http.RoundTripper enforced by the Engine's policies,
+// SSRF guard, and outbound pools.
+func (e *Engine) RoundTripper(opts ...ClientOption) http.RoundTripper {
+	rt := &roundTripper{engine: e}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(rt)
+		}
+	}
+	return rt
+}
+
+// ListenAndServe starts all configured inbound proxy listeners and blocks until
+// ctx is canceled or a listener fails unexpectedly.
+func (e *Engine) ListenAndServe(ctx context.Context) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	st := e.state.Load()
+	if len(st.cfg.Listeners) == 0 {
+		return errors.New("trectacore: no listeners configured")
+	}
+
+	errCh := make(chan error, len(st.cfg.Listeners))
+	var serveWG sync.WaitGroup
+
+	for _, lcfg := range st.cfg.Listeners {
+		ln, err := net.Listen("tcp", lcfg.Listen)
+		if err != nil {
+			_ = e.Shutdown(context.Background())
+			return fmt.Errorf("trectacore: listen %s: %w", lcfg.Listen, err)
+		}
+		serveWG.Add(1)
+		go func(l net.Listener) {
+			defer serveWG.Done()
+			if err := e.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) && !e.closed.Load() {
+				errCh <- err
+			}
+		}(ln)
+	}
+
+	select {
+	case <-ctx.Done():
+		_ = e.Shutdown(context.Background())
+		serveWG.Wait()
+		return nil
+	case err := <-errCh:
+		_ = e.Shutdown(context.Background())
+		serveWG.Wait()
+		return err
+	}
+}
+
+// Serve accepts proxy connections on ln using the one-port Mixed protocol
+// multiplexer (HTTP/1.1, HTTP CONNECT, H2C, SOCKS4/4a, SOCKS5) until ln is
+// closed or Shutdown is called.
+func (e *Engine) Serve(ln net.Listener) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+
+	mux := inbound.NewMixed(e)
+
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		return ErrEngineClosed
+	}
+	e.listeners = append(e.listeners, ln)
+	e.muxes = append(e.muxes, mux)
+	e.mu.Unlock()
+
+	err := mux.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// ServeHTTP implements inbound.Backend for HTTP and CONNECT proxy requests.
+func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	e.serveProxyHTTP(w, r)
+}
+
+// DialTarget implements inbound.Backend for SOCKS4/SOCKS5 TCP connections.
+func (e *Engine) DialTarget(ctx context.Context, subj pipeline.Subject, network, addr string) (net.Conn, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	conn, _, err := e.dial(ctx, network, addr, subj, "")
+	return conn, err
+}
+
+// DialPacket implements inbound.Backend for SOCKS5 UDP ASSOCIATE relays.
+func (e *Engine) DialPacket(_ context.Context, subj pipeline.Subject) (net.PacketConn, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	st := e.state.Load()
+	if err := st.router.Authorize(router.Input{Subject: subj}); err != nil {
+		return nil, err
+	}
+	return net.ListenPacket("udp", ":0")
+}
+
+// Snapshot returns current atomic telemetry counters.
+func (e *Engine) Snapshot() StatsSnapshot {
+	return StatsSnapshot{
+		ActiveConns:     e.activeConns.Load(),
+		TotalRequests:   e.totalReqs.Load(),
+		BlockedRequests: e.blockedReqs.Load(),
+		ReloadCount:     e.reloadCount.Load(),
+		RecentEvents:    e.ring.Len(),
+	}
+}
+
+// RecentEvents returns up to limit recent TrafficEvents in chronological order.
+func (e *Engine) RecentEvents(limit int) []pipeline.TrafficEvent {
+	return e.ring.List(limit)
+}
+
+// CapturedExchanges returns up to limit recent MITM-decrypted HTTP exchanges.
+func (e *Engine) CapturedExchanges(limit int) []mitm.Exchange {
+	if e.captures == nil {
+		return nil
+	}
+	return e.captures.list(limit)
+}
+
+// CaptureByID returns a captured MITM exchange by ID.
+func (e *Engine) CaptureByID(id string) (mitm.Exchange, bool) {
+	if e.captures == nil {
+		return mitm.Exchange{}, false
+	}
+	return e.captures.find(id)
+}
+
+// VCRInteractions returns up to limit recorded VCR interactions from the active store.
+func (e *Engine) VCRInteractions(ctx context.Context, limit int) ([]vcr.Interaction, error) {
+	st := e.state.Load()
+	if st == nil || st.vcrStore == nil {
+		return nil, nil
+	}
+	return st.vcrStore.List(ctx, limit)
+}
+
+// SubscribeEvents returns a live stream of TrafficEvents until ctx is canceled.
+func (e *Engine) SubscribeEvents(ctx context.Context) <-chan pipeline.TrafficEvent {
+	return e.hub.Subscribe(ctx, 128)
+}
+
+// Dialer connects outbound sockets through Engine routing and SSRF policies.
+type Dialer struct {
+	engine         *Engine
+	defaultSubject pipeline.Subject
+}
+
+// DialContext opens a connection to addr through the resolved outbound transport.
+func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.engine.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	subj := d.resolveSubject(ctx)
+	conn, _, err := d.engine.dial(ctx, network, addr, subj, "")
+	return conn, err
+}
+
+func (d *Dialer) resolveSubject(ctx context.Context) pipeline.Subject {
+	if subj, ok := SubjectFromContext(ctx); ok {
+		return subj
+	}
+	return d.defaultSubject
+}
+
+type roundTripper struct {
+	engine         *Engine
+	defaultSubject pipeline.Subject
+}
+
+func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.engine.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	subj := rt.defaultSubject
+	if ctxSubj, ok := SubjectFromContext(req.Context()); ok {
+		subj = ctxSubj
+	}
+
+	host := req.URL.Hostname()
+	port := resolvePort(req.URL.Scheme, req.URL.Port())
+	in := buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
+
+	st, outboundName, dialer, err := rt.engine.resolveOutbound(in)
+	meta := pipeline.RequestMeta{
+		ID:          rt.engine.nextID(),
+		Protocol:    "http",
+		Method:      req.Method,
+		Host:        host,
+		Port:        port,
+		Path:        req.URL.Path,
+		Subject:     subj,
+		ClientAddr:  req.RemoteAddr,
+		ProcessPID:  in.Process.PID,
+		ProcessName: in.Process.Name,
+		ProcessPath: in.Process.Path,
+		StartedAt:   time.Now(),
+	}
+	if err != nil {
+		rt.engine.recordBlocked(meta, outboundName, err)
+		return nil, err
+	}
+
+	var baseRT http.RoundTripper
+	if tr, ok := st.httpClients[outboundName]; ok {
+		baseRT = tr
+	} else {
+		idleTimeout := st.cfg.IdleTimeout
+		if idleTimeout <= 0 {
+			idleTimeout = 90 * time.Second
+		}
+		baseRT = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialWithOptionalPool(ctx, dialer, network, addr, subj, host)
+			},
+			IdleConnTimeout:       idleTimeout,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ForceAttemptHTTP2:     true,
+		}
+	}
+
+	effectiveRT := wrapRoundTripper(st, baseRT)
+
+	start := time.Now()
+	rt.engine.totalReqs.Add(1)
+	rt.engine.activeConns.Add(1)
+	ctx := chaos.WithSubject(chaos.WithOutbound(req.Context(), outboundName), subj.ID)
+	ctx = vcr.WithSubject(ctx, subj.ID)
+	resp, err := effectiveRT.RoundTrip(req.WithContext(ctx))
+	rt.engine.activeConns.Add(-1)
+
+	ev := pipeline.TrafficEvent{
+		Request:  meta,
+		Outbound: outboundName,
+		Duration: time.Since(start),
+	}
+	ev.Request.StartedAt = start
+	if err != nil {
+		ev.Error = err.Error()
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) {
+			ev.BlockedReason = err.Error()
+			rt.engine.blockedReqs.Add(1)
+		}
+	} else if resp != nil {
+		ev.StatusCode = resp.StatusCode
+	}
+	rt.engine.emit(ev)
+	return resp, err
+}
+
+func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.Subject, method string) (net.Conn, string, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, "", fmt.Errorf("trectacore: invalid address %q: %w", addr, err)
+	}
+	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+
+	in := buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
+	_, outboundName, dialer, err := e.resolveOutbound(in)
+	meta := pipeline.RequestMeta{
+		ID:          e.nextID(),
+		Protocol:    network,
+		Method:      method,
+		Host:        host,
+		Port:        uint16(portNum),
+		Subject:     subj,
+		ProcessPID:  in.Process.PID,
+		ProcessName: in.Process.Name,
+		ProcessPath: in.Process.Path,
+		StartedAt:   time.Now(),
+	}
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		return nil, outboundName, err
+	}
+
+	e.totalReqs.Add(1)
+	ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
+	var conn net.Conn
+	usedName := outboundName
+	if p, isPool := dialer.(*pool.Pool); isPool {
+		key := subj.StickyKey
+		if key == "" {
+			key = host
+		}
+		var member string
+		conn, member, err = p.DialWithKey(ctx, network, addr, key)
+		if member != "" {
+			usedName = outboundName + "/" + member
+		}
+	} else {
+		conn, err = dialer.DialContext(ctx, network, addr)
+	}
+
+	if err != nil {
+		ev := pipeline.TrafficEvent{
+			Request:  meta,
+			Outbound: usedName,
+			Duration: time.Since(meta.StartedAt),
+			Error:    err.Error(),
+		}
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) {
+			ev.BlockedReason = err.Error()
+			e.blockedReqs.Add(1)
+		}
+		e.emit(ev)
+		return nil, usedName, err
+	}
+
+	var targetIP string
+	if conn.RemoteAddr() != nil {
+		targetIP = conn.RemoteAddr().String()
+	}
+	e.emit(pipeline.TrafficEvent{
+		Request:  meta,
+		Outbound: usedName,
+		TargetIP: targetIP,
+		Duration: time.Since(meta.StartedAt),
+	})
+	return conn, usedName, nil
+}
+
+func (e *Engine) resolveOutbound(in router.Input) (*runtimeState, string, transport.Dialer, error) {
+	st := e.state.Load()
+	if err := st.router.Authorize(in); err != nil {
+		return st, "", nil, err
+	}
+
+	outboundName := st.router.Match(in, st.validOutbounds)
+	if outboundName == "block" {
+		return st, "block", nil, ErrOutboundBlocked
+	}
+	if g, isGraph := st.graphs[outboundName]; isGraph {
+		hops, err := g.Resolve(in, st.validOutbounds)
+		if err != nil {
+			return st, outboundName, nil, fmt.Errorf("trectacore: resolve graph %q: %w", outboundName, err)
+		}
+		if len(hops) == 1 && hops[0] == "block" {
+			return st, outboundName + "->block", nil, ErrOutboundBlocked
+		}
+		d, err := buildDynamicChain(st, hops, in)
+		if err != nil {
+			return st, outboundName, nil, err
+		}
+		return st, outboundName + "->[" + strings.Join(hops, "->") + "]", d, nil
+	}
+	dialer, ok := st.outbounds[outboundName]
+	if !ok {
+		return st, outboundName, nil, fmt.Errorf("trectacore: outbound %q not found", outboundName)
+	}
+	return st, outboundName, dialer, nil
+}
+
+func (e *Engine) serveProxyHTTP(w http.ResponseWriter, r *http.Request) {
+	subj := subjectFromProxyRequest(r)
+	if r.Method == http.MethodConnect {
+		e.handleConnect(w, r, subj)
+		return
+	}
+	e.handleHTTPForward(w, r, subj)
+}
+
+func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipeline.Subject) {
+	e.wg.Add(1)
+	defer e.wg.Done()
+
+	start := time.Now()
+	target := r.Host
+	if !strings.Contains(target, ":") {
+		target = net.JoinHostPort(target, "443")
+	}
+
+	host, portStr, _ := net.SplitHostPort(target)
+	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+
+	in := buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
+	st, outboundName, dialer, err := e.resolveOutbound(in)
+	meta := pipeline.RequestMeta{
+		ID:          e.nextID(),
+		Protocol:    "connect",
+		Method:      http.MethodConnect,
+		Host:        host,
+		Port:        uint16(portNum),
+		Subject:     subj,
+		ClientAddr:  r.RemoteAddr,
+		ProcessPID:  in.Process.PID,
+		ProcessName: in.Process.Name,
+		ProcessPath: in.Process.Path,
+		StartedAt:   start,
+	}
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+
+	if st.mitm != nil && !st.mitm.ShouldBypass(host) {
+		e.totalReqs.Add(1)
+		e.activeConns.Add(1)
+		defer e.activeConns.Add(-1)
+
+		dialUpstream := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
+			return dialWithOptionalPool(ctx, dialer, network, addr, subj, host)
+		}
+		mitmTransport := &http.Transport{
+			DialContext:         dialUpstream,
+			IdleConnTimeout:     st.cfg.IdleTimeout,
+			TLSHandshakeTimeout: 10 * time.Second,
+			ForceAttemptHTTP2:   false,
+		}
+		mitmRT := wrapRoundTripper(st, mitmTransport)
+		st.mitm.ServeConnect(w, r, dialUpstream, mitmRT)
+		e.emit(pipeline.TrafficEvent{
+			Request:    meta,
+			Outbound:   outboundName + "(mitm)",
+			StatusCode: http.StatusOK,
+			Duration:   time.Since(start),
+		})
+		return
+	}
+
+	e.totalReqs.Add(1)
+	dialCtx := chaos.WithSubject(chaos.WithOutbound(r.Context(), outboundName), subj.ID)
+	upstreamConn, err := dialWithOptionalPool(dialCtx, dialer, "tcp", target, subj, host)
+	if err != nil {
+		status := http.StatusBadGateway
+		ev := pipeline.TrafficEvent{
+			Request:    meta,
+			Outbound:   outboundName,
+			StatusCode: status,
+			Duration:   time.Since(start),
+			Error:      err.Error(),
+		}
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) {
+			status = http.StatusForbidden
+			ev.StatusCode = status
+			ev.BlockedReason = err.Error()
+			e.blockedReqs.Add(1)
+		}
+		e.emit(ev)
+		http.Error(w, err.Error(), status)
+		return
+	}
+	defer upstreamConn.Close()
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufRW, err := hijacker.Hijack()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer clientConn.Close()
+
+	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+
+	e.activeConns.Add(1)
+	defer e.activeConns.Add(-1)
+
+	var clientReader io.Reader = clientConn
+	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+		clientReader = io.MultiReader(bufRW.Reader, clientConn)
+	}
+
+	bytesOut, bytesIn := copyBidirectional(clientConn, clientReader, upstreamConn)
+	var targetIP string
+	if upstreamConn.RemoteAddr() != nil {
+		targetIP = upstreamConn.RemoteAddr().String()
+	}
+
+	e.emit(pipeline.TrafficEvent{
+		Request:    meta,
+		Outbound:   outboundName,
+		TargetIP:   targetIP,
+		StatusCode: http.StatusOK,
+		Duration:   time.Since(start),
+		BytesIn:    bytesIn,
+		BytesOut:   bytesOut,
+	})
+}
+
+func (e *Engine) handleHTTPForward(w http.ResponseWriter, r *http.Request, subj pipeline.Subject) {
+	e.wg.Add(1)
+	defer e.wg.Done()
+
+	if !r.URL.IsAbs() {
+		http.Error(w, "trectacore: absolute URL required for plain HTTP proxy requests", http.StatusBadRequest)
+		return
+	}
+
+	outReq := r.Clone(WithContextSubject(r.Context(), subj))
+	outReq.RequestURI = ""
+	stripHopByHopHeaders(outReq.Header)
+
+	resp, err := e.RoundTripper(WithClientSubject(subj)).RoundTrip(outReq)
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) || errors.Is(err, ErrOutboundBlocked) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	defer resp.Body.Close()
+
+	stripHopByHopHeaders(resp.Header)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (e *Engine) recordBlocked(meta pipeline.RequestMeta, outbound string, err error) {
+	e.totalReqs.Add(1)
+	e.blockedReqs.Add(1)
+	e.emit(pipeline.TrafficEvent{
+		Request:       meta,
+		Outbound:      outbound,
+		StatusCode:    http.StatusForbidden,
+		Duration:      time.Since(meta.StartedAt),
+		Error:         err.Error(),
+		BlockedReason: err.Error(),
+	})
+}
+
+func (e *Engine) emit(ev pipeline.TrafficEvent) {
+	e.ring.Push(ev)
+	e.hub.Publish(ev)
+}
+
+func (e *Engine) nextID() string {
+	return strconv.FormatUint(e.reqSeq.Add(1), 10)
+}
+
+func buildRuntimeState(
+	cfg *Config,
+	reg *transport.Registry,
+	extVCRStore vcr.Store,
+	extCA *mitm.CA,
+	onCapture func(mitm.Exchange),
+) (*runtimeState, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	guard, err := ssrf.NewGuard(ssrf.Policy{
+		DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
+		AllowCIDRs:          cfg.SSRF.AllowCIDRs,
+		DenyCIDRs:           cfg.SSRF.DenyCIDRs,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	resolver, err := buildDNSResolver(cfg.DNS)
+	if err != nil {
+		return nil, err
+	}
+
+	chaosMW := chaos.NewMiddleware(cfg.Chaos)
+
+	outbounds := make(map[string]transport.Dialer, len(cfg.Outbounds)+1)
+	rawOutbounds := make(map[string]transport.Dialer, len(cfg.Outbounds)+1)
+	outboundCfgByName := make(map[string]OutboundConfig, len(cfg.Outbounds))
+	graphs := make(map[string]*router.Graph)
+	validOutbounds := map[string]struct{}{
+		"block": {},
+	}
+
+	// Build concrete outbounds first so chain, pool, and graph outbounds can reference them.
+	for _, ob := range cfg.Outbounds {
+		outboundCfgByName[ob.Name] = ob
+		if strings.EqualFold(ob.Type, "pool") || strings.EqualFold(ob.Type, "chain") || strings.EqualFold(ob.Type, "graph") {
+			continue
+		}
+		d, err := reg.Build(transport.Spec{
+			Name:               ob.Name,
+			Type:               ob.Type,
+			Addr:               ob.Addr,
+			LocalAddr:          ob.LocalAddr,
+			Username:           ob.Username,
+			Password:           ob.Password,
+			Bearer:             ob.Bearer,
+			TLS:                ob.TLS,
+			ServerName:         ob.ServerName,
+			InsecureSkipVerify: ob.InsecureSkipVerify,
+			Timeout:            cfg.DialTimeout,
+			Guard:              guard,
+			Resolver:           resolver,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("trectacore: build outbound %q: %w", ob.Name, err)
+		}
+		rawOutbounds[ob.Name] = d
+		outbounds[ob.Name] = chaosMW.WrapDialer(d)
+		validOutbounds[ob.Name] = struct{}{}
+	}
+
+	// Build chain outbounds over concrete hops.
+	for _, ob := range cfg.Outbounds {
+		if !strings.EqualFold(ob.Type, "chain") {
+			continue
+		}
+		hops := make([]chain.Hop, 0, len(ob.Chain))
+		for _, hopName := range ob.Chain {
+			d, ok := rawOutbounds[hopName]
+			if !ok {
+				return nil, fmt.Errorf("trectacore: chain %q hop %q must be a concrete non-pool/non-chain outbound", ob.Name, hopName)
+			}
+			hopCfg := outboundCfgByName[hopName]
+			hops = append(hops, chain.Hop{
+				Addr:   extractHopAddr(hopCfg.Addr, hopCfg.Type),
+				Dialer: d,
+			})
+		}
+		c, err := chain.New(hops...)
+		if err != nil {
+			return nil, fmt.Errorf("trectacore: build chain %q: %w", ob.Name, err)
+		}
+		rawOutbounds[ob.Name] = c
+		outbounds[ob.Name] = chaosMW.WrapDialer(c)
+		validOutbounds[ob.Name] = struct{}{}
+	}
+
+	for _, ob := range cfg.Outbounds {
+		if !strings.EqualFold(ob.Type, "pool") {
+			continue
+		}
+		members := make([]pool.MemberSpec, 0, len(ob.Pool.Members))
+		for _, memberName := range ob.Pool.Members {
+			d, ok := outbounds[memberName]
+			if !ok {
+				return nil, fmt.Errorf("trectacore: pool %q member %q must be a non-pool outbound", ob.Name, memberName)
+			}
+			members = append(members, pool.MemberSpec{
+				Name:   memberName,
+				Dialer: d,
+			})
+		}
+		p, err := pool.New(members, pool.Options{
+			Strategy:      pool.Strategy(ob.Pool.Strategy),
+			StickyTTL:     ob.Pool.StickyTTL,
+			Cooldown:      ob.Pool.Cooldown,
+			FailThreshold: ob.Pool.FailThreshold,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("trectacore: build pool %q: %w", ob.Name, err)
+		}
+		outbounds[ob.Name] = p
+		validOutbounds[ob.Name] = struct{}{}
+	}
+
+	for _, ob := range cfg.Outbounds {
+		if !strings.EqualFold(ob.Type, "graph") || ob.Graph == nil {
+			continue
+		}
+		nodes := make(map[string]router.GraphNode, len(ob.Graph.Nodes))
+		for nodeName, nodeCfg := range ob.Graph.Nodes {
+			nodeRules := make([]router.RuleSpec, len(nodeCfg.Rules))
+			for i, r := range nodeCfg.Rules {
+				nodeRules[i] = toRouterRule(r)
+			}
+			nodes[nodeName] = router.GraphNode{
+				Name:    nodeName,
+				Rules:   nodeRules,
+				Default: nodeCfg.Default,
+				Next:    nodeCfg.Next,
+			}
+		}
+		graphs[ob.Name] = &router.Graph{
+			Entry: ob.Graph.Entry,
+			Nodes: nodes,
+		}
+		validOutbounds[ob.Name] = struct{}{}
+	}
+
+	// Ensure default "direct" exists when config omits explicit outbounds.
+	if len(outbounds) == 0 && len(graphs) == 0 {
+		d, err := reg.Build(transport.Spec{
+			Name:     "direct",
+			Type:     "direct",
+			Timeout:  cfg.DialTimeout,
+			Guard:    guard,
+			Resolver: resolver,
+		})
+		if err != nil {
+			return nil, err
+		}
+		outbounds["direct"] = chaosMW.WrapDialer(d)
+		validOutbounds["direct"] = struct{}{}
+	}
+
+	subjPolicies := make([]router.SubjectPolicy, len(cfg.Subjects))
+	for i, s := range cfg.Subjects {
+		subjPolicies[i] = router.SubjectPolicy{
+			ID:           s.ID,
+			AllowDomains: s.AllowDomains,
+			AllowPorts:   s.AllowPorts,
+			AllowMethods: s.AllowMethods,
+		}
+	}
+
+	rules := make([]router.RuleSpec, len(cfg.Routes))
+	for i, r := range cfg.Routes {
+		rules[i] = toRouterRule(r)
+	}
+
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 90 * time.Second
+	}
+
+	httpClients := make(map[string]*http.Transport, len(outbounds))
+	for name, dialer := range outbounds {
+		d := dialer
+		httpClients[name] = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if p, isPool := d.(*pool.Pool); isPool {
+					subj, _ := SubjectFromContext(ctx)
+					key := subj.StickyKey
+					if key == "" {
+						key = addr
+					}
+					c, _, err := p.DialWithKey(ctx, network, addr, key)
+					return c, err
+				}
+				return d.DialContext(ctx, network, addr)
+			},
+			IdleConnTimeout:       idleTimeout,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ForceAttemptHTTP2:     true,
+		}
+	}
+
+	vcrMode := vcr.Mode(strings.ToLower(strings.TrimSpace(cfg.VCR.Mode)))
+	vcrStore := extVCRStore
+	ownsVCR := false
+	if vcrStore == nil && vcrMode != "" && vcrMode != vcr.ModeOff {
+		if cfg.VCR.JSONPath != "" {
+			js, err := vcr.NewJSONFileStore(cfg.VCR.JSONPath)
+			if err != nil {
+				return nil, fmt.Errorf("trectacore: open vcr json store: %w", err)
+			}
+			vcrStore = js
+			ownsVCR = true
+		} else {
+			vcrStore = vcr.NewMemoryStore()
+			ownsVCR = true
+		}
+	}
+
+	var mitmInt *mitm.Interceptor
+	if cfg.MITM.Enabled {
+		ca := extCA
+		if ca == nil && cfg.MITM.CertPath != "" && cfg.MITM.KeyPath != "" {
+			loaded, err := mitm.LoadCA(cfg.MITM.CertPath, cfg.MITM.KeyPath)
+			if err != nil {
+				return nil, fmt.Errorf("trectacore: load mitm ca: %w", err)
+			}
+			ca = loaded
+		}
+		if ca == nil {
+			generated, err := mitm.GenerateCA("trecta-mitm-ca", 365*24*time.Hour)
+			if err != nil {
+				return nil, fmt.Errorf("trectacore: generate mitm ca: %w", err)
+			}
+			ca = generated
+		}
+		mitmInt = mitm.NewInterceptor(mitm.Config{
+			CA:              ca,
+			BypassDomains:   cfg.MITM.BypassDomains,
+			BypassSuffixes:  cfg.MITM.BypassSuffixes,
+			MaxCaptureBytes: cfg.MITM.MaxCaptureBytes,
+			OnExchange:      onCapture,
+		})
+	}
+
+	return &runtimeState{
+		cfg:            cfg,
+		guard:          guard,
+		router:         router.New(subjPolicies, rules, cfg.DefaultOutbound),
+		outbounds:      outbounds,
+		rawOutbounds:   rawOutbounds,
+		outboundCfgs:   outboundCfgByName,
+		graphs:         graphs,
+		validOutbounds: validOutbounds,
+		httpClients:    httpClients,
+		chaos:          chaosMW,
+		vcrMode:        vcrMode,
+		vcrStore:       vcrStore,
+		ownsVCRStore:   ownsVCR,
+		mitm:           mitmInt,
+	}, nil
+}
+
+func dialWithOptionalPool(ctx context.Context, d transport.Dialer, network, addr string, subj pipeline.Subject, host string) (net.Conn, error) {
+	if p, ok := d.(*pool.Pool); ok {
+		key := subj.StickyKey
+		if key == "" {
+			key = host
+		}
+		conn, _, err := p.DialWithKey(ctx, network, addr, key)
+		return conn, err
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+func subjectFromProxyRequest(r *http.Request) pipeline.Subject {
+	auth := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
+	if auth == "" {
+		return pipeline.Subject{}
+	}
+	scheme, creds, ok := strings.Cut(auth, " ")
+	if !ok {
+		return pipeline.Subject{}
+	}
+	switch strings.ToLower(scheme) {
+	case "basic":
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(creds))
+		if err != nil {
+			return pipeline.Subject{}
+		}
+		user, _, _ := strings.Cut(string(decoded), ":")
+		return pipeline.ParseUsernameRouting(user)
+	case "bearer":
+		return pipeline.Subject{
+			ID:         "bearer",
+			AuthMethod: "bearer",
+		}
+	default:
+		return pipeline.Subject{}
+	}
+}
+
+func resolvePort(scheme, rawPort string) uint16 {
+	if rawPort != "" {
+		if p, err := strconv.ParseUint(rawPort, 10, 16); err == nil {
+			return uint16(p)
+		}
+	}
+	if strings.EqualFold(scheme, "https") {
+		return 443
+	}
+	return 80
+}
+
+func copyBidirectional(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) (bytesOut, bytesIn int64) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		bytesOut, _ = io.Copy(upstreamConn, clientReader)
+		closeWrite(upstreamConn)
+	}()
+
+	go func() {
+		defer wg.Done()
+		bytesIn, _ = io.Copy(clientConn, upstreamConn)
+		closeWrite(clientConn)
+	}()
+
+	wg.Wait()
+	return bytesOut, bytesIn
+}
+
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	for _, k := range hopByHopHeaders {
+		h.Del(k)
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func buildDNSResolver(cfg DNSConfig) (dns.Resolver, error) {
+	if len(cfg.DefaultUpstreams) == 0 && len(cfg.Rules) == 0 &&
+		cfg.MinTTL == 0 && cfg.MaxTTL == 0 && cfg.QueryTimeout == 0 && !cfg.DoHUseGET {
+		return nil, nil
+	}
+	rules := make([]dns.Rule, len(cfg.Rules))
+	for i, r := range cfg.Rules {
+		rules[i] = dns.Rule{
+			DomainSuffix: r.DomainSuffix,
+			Upstreams:    r.Upstreams,
+		}
+	}
+	return dns.NewSplitResolver(dns.Config{
+		DefaultUpstreams: cfg.DefaultUpstreams,
+		Rules:            rules,
+		MinTTL:           cfg.MinTTL,
+		MaxTTL:           cfg.MaxTTL,
+		QueryTimeout:     cfg.QueryTimeout,
+		DoHUseGET:        cfg.DoHUseGET,
+	})
+}
+
+func extractHopAddr(rawAddr, typ string) string {
+	rawAddr = strings.TrimSpace(rawAddr)
+	if rawAddr == "" || !strings.Contains(rawAddr, "://") {
+		return rawAddr
+	}
+	u, err := url.Parse(rawAddr)
+	if err != nil || u.Host == "" {
+		return rawAddr
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return u.Host
+	}
+	defaultPort := "80"
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "https":
+		defaultPort = "443"
+	case "socks5":
+		defaultPort = "1080"
+	case "http":
+		defaultPort = "8080"
+	}
+	return net.JoinHostPort(strings.Trim(u.Host, "[]"), defaultPort)
+}
+
+func toRouterRule(r RouteConfig) router.RuleSpec {
+	spec := toRouterMatchOnly(r.Match)
+	spec.Outbound = r.Outbound
+	spec.Next = r.Next
+	return spec
+}
+
+func toRouterMatchOnly(m MatchRule) router.RuleSpec {
+	var ranges []router.PortRange
+	if len(m.PortRanges) > 0 {
+		ranges = make([]router.PortRange, len(m.PortRanges))
+		for i, pr := range m.PortRanges {
+			ranges[i] = router.PortRange{Min: pr.Min, Max: pr.Max}
+		}
+	}
+	var allOf []router.RuleSpec
+	if len(m.AllOf) > 0 {
+		allOf = make([]router.RuleSpec, len(m.AllOf))
+		for i, sub := range m.AllOf {
+			allOf[i] = toRouterMatchOnly(sub)
+		}
+	}
+	var anyOf []router.RuleSpec
+	if len(m.AnyOf) > 0 {
+		anyOf = make([]router.RuleSpec, len(m.AnyOf))
+		for i, sub := range m.AnyOf {
+			anyOf[i] = toRouterMatchOnly(sub)
+		}
+	}
+	var notRule *router.RuleSpec
+	if m.Not != nil {
+		nr := toRouterMatchOnly(*m.Not)
+		notRule = &nr
+	}
+	return router.RuleSpec{
+		Subjects:       m.Subjects,
+		SubjectTags:    m.SubjectTags,
+		Protocols:      m.Protocols,
+		Networks:       m.Networks,
+		ExactDomains:   m.ExactDomains,
+		DomainSuffix:   m.DomainSuffix,
+		DomainKeywords: m.DomainKeywords,
+		DomainRegex:    m.DomainRegex,
+		DestCIDRs:      m.DestCIDRs,
+		ClientCIDRs:    m.ClientCIDRs,
+		Ports:          m.Ports,
+		PortRanges:     ranges,
+		Methods:        m.Methods,
+		URLRegex:       m.URLRegex,
+		PathPrefixes:   m.PathPrefixes,
+		Headers:        m.Headers,
+		QueryParams:    m.QueryParams,
+		ProcessNames:   m.ProcessNames,
+		ProcessPaths:   m.ProcessPaths,
+		AllOf:          allOf,
+		AnyOf:          anyOf,
+		Not:            notRule,
+	}
+}
+
+func buildRouterInput(
+	ctx context.Context,
+	subj pipeline.Subject,
+	protocol, network, host string,
+	port uint16,
+	method, rawURL, path string,
+	headers http.Header,
+	remoteAddr string,
+) router.Input {
+	in := router.Input{
+		Subject:  subj,
+		Protocol: protocol,
+		Network:  network,
+		Host:     host,
+		Port:     port,
+		Method:   method,
+		URL:      rawURL,
+		Path:     path,
+		Headers:  headers,
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		in.DestIP = ip
+	}
+	if remoteAddr != "" {
+		if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+			in.ClientIP = ap.Addr()
+			if ap.Addr().IsLoopback() && ctx != nil {
+				if la, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+					if lap, err := netip.ParseAddrPort(la.String()); err == nil {
+						if proc, ok := process.LookupByConn(ap, lap, "tcp"); ok {
+							in.Process = proc
+						}
+					}
+				}
+			}
+		}
+	}
+	return in
+}
+
+func buildDynamicChain(st *runtimeState, hopNames []string, _ router.Input) (transport.Dialer, error) {
+	if len(hopNames) == 0 {
+		return nil, errors.New("trectacore: empty graph hop list")
+	}
+	if len(hopNames) == 1 {
+		d, ok := st.outbounds[hopNames[0]]
+		if !ok {
+			return nil, fmt.Errorf("trectacore: graph outbound %q not found", hopNames[0])
+		}
+		return d, nil
+	}
+	hops := make([]chain.Hop, 0, len(hopNames))
+	for _, name := range hopNames {
+		d, ok := st.rawOutbounds[name]
+		if !ok {
+			d, ok = st.outbounds[name]
+		}
+		if !ok {
+			return nil, fmt.Errorf("trectacore: graph hop %q not found", name)
+		}
+		hopCfg := st.outboundCfgs[name]
+		hops = append(hops, chain.Hop{
+			Addr:   extractHopAddr(hopCfg.Addr, hopCfg.Type),
+			Dialer: d,
+		})
+	}
+	c, err := chain.New(hops...)
+	if err != nil {
+		return nil, fmt.Errorf("trectacore: build dynamic chain: %w", err)
+	}
+	if st.chaos != nil {
+		return st.chaos.WrapDialer(c), nil
+	}
+	return c, nil
+}
+
+func wrapRoundTripper(st *runtimeState, base http.RoundTripper) http.RoundTripper {
+	rt := base
+	if st.chaos != nil {
+		rt = st.chaos.WrapRoundTripper(rt)
+	}
+	if st.vcrStore != nil && st.vcrMode != "" && st.vcrMode != vcr.ModeOff {
+		rt = vcr.RoundTripper(st.vcrMode, st.vcrStore, rt)
+	}
+	return rt
+}

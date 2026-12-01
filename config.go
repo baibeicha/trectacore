@@ -1,0 +1,348 @@
+// Package trectacore provides a modular, embeddable Go network proxy and
+// egress routing engine supporting in-process integration (http.RoundTripper,
+// DialContext) and standalone proxy servers with atomic hot-reload.
+package trectacore
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/baibeicha/trectacore/chaos"
+)
+
+// Config defines the runtime configuration for a trectacore Engine.
+type Config struct {
+	Version         int              `json:"version" yaml:"version"`
+	Listeners       []ListenerConfig `json:"listeners" yaml:"listeners"`
+	DNS             DNSConfig        `json:"dns" yaml:"dns"`
+	SSRF            SSRFConfig       `json:"ssrf" yaml:"ssrf"`
+	Chaos           chaos.Policy     `json:"chaos" yaml:"chaos"`
+	VCR             VCRConfig        `json:"vcr" yaml:"vcr"`
+	MITM            MITMConfig       `json:"mitm" yaml:"mitm"`
+	TUN             TUNConfig        `json:"tun" yaml:"tun"`
+	SysProxy        SysProxyConfig   `json:"sysproxy" yaml:"sysproxy"`
+	Subjects        []SubjectConfig  `json:"subjects" yaml:"subjects"`
+	Outbounds       []OutboundConfig `json:"outbounds" yaml:"outbounds"`
+	Routes          []RouteConfig    `json:"routes" yaml:"routes"`
+	DefaultOutbound string           `json:"default_outbound" yaml:"default_outbound"`
+	RingBufferSize  int              `json:"ring_buffer_size" yaml:"ring_buffer_size"`
+	DialTimeout     time.Duration    `json:"dial_timeout" yaml:"dial_timeout"`
+	IdleTimeout     time.Duration    `json:"idle_timeout" yaml:"idle_timeout"`
+}
+
+// VCRConfig configures HTTP recording and offline replay.
+type VCRConfig struct {
+	Mode     string `json:"mode" yaml:"mode"` // "off" | "record" | "replay" | "auto"
+	DBPath   string `json:"db_path" yaml:"db_path"`
+	JSONPath string `json:"json_path" yaml:"json_path"`
+}
+
+// MITMConfig configures optional TLS interception and Root CA paths.
+type MITMConfig struct {
+	Enabled         bool     `json:"enabled" yaml:"enabled"`
+	CertPath        string   `json:"cert_path" yaml:"cert_path"`
+	KeyPath         string   `json:"key_path" yaml:"key_path"`
+	BypassDomains   []string `json:"bypass_domains" yaml:"bypass_domains"`
+	BypassSuffixes  []string `json:"bypass_suffixes" yaml:"bypass_suffixes"`
+	MaxCaptureBytes int      `json:"max_capture_bytes" yaml:"max_capture_bytes"`
+}
+
+// TUNConfig configures the optional Wintun/gVisor TUN interface.
+type TUNConfig struct {
+	Enabled       bool     `json:"enabled" yaml:"enabled"`
+	Name          string   `json:"name" yaml:"name"`
+	MTU           int      `json:"mtu" yaml:"mtu"`
+	Addr          string   `json:"addr" yaml:"addr"`
+	DNS           string   `json:"dns" yaml:"dns"`
+	ExcludeCIDRs  []string `json:"exclude_cidrs" yaml:"exclude_cidrs"`
+	BypassDomains []string `json:"bypass_domains" yaml:"bypass_domains"`
+	FakeIPPrefix  string   `json:"fake_ip_prefix" yaml:"fake_ip_prefix"`
+}
+
+// SysProxyConfig configures automatic OS system proxy management.
+type SysProxyConfig struct {
+	Enabled bool     `json:"enabled" yaml:"enabled"`
+	Bypass  []string `json:"bypass" yaml:"bypass"`
+}
+
+// DNSConfig configures split-DNS resolution, DoH/DoT upstreams, and TTL caching.
+type DNSConfig struct {
+	DefaultUpstreams []string        `json:"default_upstreams" yaml:"default_upstreams"`
+	Rules            []DNSRuleConfig `json:"rules" yaml:"rules"`
+	MinTTL           time.Duration   `json:"min_ttl" yaml:"min_ttl"`
+	MaxTTL           time.Duration   `json:"max_ttl" yaml:"max_ttl"`
+	QueryTimeout     time.Duration   `json:"query_timeout" yaml:"query_timeout"`
+	DoHUseGET        bool            `json:"doh_use_get" yaml:"doh_use_get"`
+}
+
+// DNSRuleConfig maps a domain suffix to specific upstream DNS servers.
+type DNSRuleConfig struct {
+	DomainSuffix string   `json:"domain_suffix" yaml:"domain_suffix"`
+	Upstreams    []string `json:"upstreams" yaml:"upstreams"`
+}
+
+// ListenerConfig configures an inbound proxy listener.
+type ListenerConfig struct {
+	Name   string `json:"name" yaml:"name"`
+	Type   string `json:"type" yaml:"type"` // "mixed" | "http"
+	Listen string `json:"listen" yaml:"listen"`
+}
+
+// SSRFConfig configures post-DNS socket address filtering.
+type SSRFConfig struct {
+	DenyPrivateNetworks bool     `json:"deny_private_networks" yaml:"deny_private_networks"`
+	AllowCIDRs          []string `json:"allow_cidrs" yaml:"allow_cidrs"`
+	DenyCIDRs           []string `json:"deny_cidrs" yaml:"deny_cidrs"`
+}
+
+// SubjectConfig defines zero-trust egress policy rules for an authenticated caller.
+type SubjectConfig struct {
+	ID           string   `json:"id" yaml:"id"`
+	AllowDomains []string `json:"allow_domains" yaml:"allow_domains"`
+	AllowPorts   []uint16 `json:"allow_ports" yaml:"allow_ports"`
+	AllowMethods []string `json:"allow_methods" yaml:"allow_methods"`
+}
+
+// OutboundConfig defines an upstream transport, proxy chain, DAG graph, or balanced pool.
+type OutboundConfig struct {
+	Name               string       `json:"name" yaml:"name"`
+	Type               string       `json:"type" yaml:"type"` // "direct" | "pool" | "block" | "http" | "https" | "socks5" | "chain" | "graph"
+	Addr               string       `json:"addr" yaml:"addr"`
+	LocalAddr          string       `json:"local_addr" yaml:"local_addr"`
+	Username           string       `json:"username,omitempty" yaml:"username,omitempty"`
+	Password           string       `json:"password,omitempty" yaml:"password,omitempty"`
+	Bearer             string       `json:"bearer,omitempty" yaml:"bearer,omitempty"`
+	TLS                bool         `json:"tls,omitempty" yaml:"tls,omitempty"`
+	ServerName         string       `json:"server_name,omitempty" yaml:"server_name,omitempty"`
+	InsecureSkipVerify bool         `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
+	Chain              []string     `json:"chain,omitempty" yaml:"chain,omitempty"`
+	Pool               *PoolConfig  `json:"pool,omitempty" yaml:"pool,omitempty"`
+	Graph              *GraphConfig `json:"graph,omitempty" yaml:"graph,omitempty"`
+}
+
+// GraphConfig defines a conditional multi-hop proxy routing DAG.
+type GraphConfig struct {
+	Entry string                     `json:"entry" yaml:"entry"`
+	Nodes map[string]GraphNodeConfig `json:"nodes" yaml:"nodes"`
+}
+
+// GraphNodeConfig defines one decision node inside a GraphConfig.
+type GraphNodeConfig struct {
+	Rules   []RouteConfig `json:"rules" yaml:"rules"`
+	Default string        `json:"default" yaml:"default"`
+	Next    string        `json:"next,omitempty" yaml:"next,omitempty"`
+}
+
+// PortRangeConfig represents an inclusive TCP/UDP port range [Min, Max].
+type PortRangeConfig struct {
+	Min uint16 `json:"min" yaml:"min"`
+	Max uint16 `json:"max" yaml:"max"`
+}
+
+// PoolConfig configures load balancing and quarantine behavior for pool outbounds.
+type PoolConfig struct {
+	Strategy      string        `json:"strategy" yaml:"strategy"` // "round-robin" | "least-latency" | "consistent-hash" | "sticky-session"
+	StickyTTL     time.Duration `json:"sticky_ttl" yaml:"sticky_ttl"`
+	Cooldown      time.Duration `json:"cooldown" yaml:"cooldown"`
+	FailThreshold int           `json:"fail_threshold" yaml:"fail_threshold"`
+	Members       []string      `json:"members" yaml:"members"` // Outbound names referenced as pool members
+}
+
+// RouteConfig binds a match rule to a target outbound name and optional next graph node.
+type RouteConfig struct {
+	Match    MatchRule `json:"match" yaml:"match"`
+	Outbound string    `json:"outbound" yaml:"outbound"`
+	Next     string    `json:"next,omitempty" yaml:"next,omitempty"`
+}
+
+// MatchRule describes matching predicates for routing decisions.
+type MatchRule struct {
+	Subjects       []string          `json:"subjects,omitempty" yaml:"subjects,omitempty"`
+	SubjectTags    map[string]string `json:"subject_tags,omitempty" yaml:"subject_tags,omitempty"`
+	Protocols      []string          `json:"protocols,omitempty" yaml:"protocols,omitempty"`
+	Networks       []string          `json:"networks,omitempty" yaml:"networks,omitempty"`
+	ExactDomains   []string          `json:"exact_domains,omitempty" yaml:"exact_domains,omitempty"`
+	DomainSuffix   []string          `json:"domain_suffix,omitempty" yaml:"domain_suffix,omitempty"`
+	DomainKeywords []string          `json:"domain_keywords,omitempty" yaml:"domain_keywords,omitempty"`
+	DomainRegex    []string          `json:"domain_regex,omitempty" yaml:"domain_regex,omitempty"`
+	DestCIDRs      []string          `json:"dest_cidrs,omitempty" yaml:"dest_cidrs,omitempty"`
+	ClientCIDRs    []string          `json:"client_cidrs,omitempty" yaml:"client_cidrs,omitempty"`
+	Ports          []uint16          `json:"ports,omitempty" yaml:"ports,omitempty"`
+	PortRanges     []PortRangeConfig `json:"port_ranges,omitempty" yaml:"port_ranges,omitempty"`
+	Methods        []string          `json:"methods,omitempty" yaml:"methods,omitempty"`
+	URLRegex       []string          `json:"url_regex,omitempty" yaml:"url_regex,omitempty"`
+	PathPrefixes   []string          `json:"path_prefixes,omitempty" yaml:"path_prefixes,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	QueryParams    map[string]string `json:"query_params,omitempty" yaml:"query_params,omitempty"`
+	ProcessNames   []string          `json:"process_names,omitempty" yaml:"process_names,omitempty"`
+	ProcessPaths   []string          `json:"process_paths,omitempty" yaml:"process_paths,omitempty"`
+	AllOf          []MatchRule       `json:"all_of,omitempty" yaml:"all_of,omitempty"`
+	AnyOf          []MatchRule       `json:"any_of,omitempty" yaml:"any_of,omitempty"`
+	Not            *MatchRule        `json:"not,omitempty" yaml:"not,omitempty"`
+}
+
+// DefaultConfig returns a production-safe baseline configuration with SSRF
+// protection enabled and a direct outbound configured.
+func DefaultConfig() *Config {
+	return &Config{
+		Version: 1,
+		SSRF: SSRFConfig{
+			DenyPrivateNetworks: true,
+		},
+		Outbounds: []OutboundConfig{
+			{Name: "direct", Type: "direct"},
+		},
+		DefaultOutbound: "direct",
+		RingBufferSize:  1000,
+		DialTimeout:     10 * time.Second,
+		IdleTimeout:     90 * time.Second,
+	}
+}
+
+var validPoolStrategies = []string{
+	"",
+	"round-robin",
+	"least-latency",
+	"consistent-hash",
+	"sticky-session",
+}
+
+// Validate checks structural and semantic correctness of the Config before applying it.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("trectacore: nil config")
+	}
+	if c.RingBufferSize < 0 {
+		return fmt.Errorf("trectacore: ring_buffer_size must be >= 0, got %d", c.RingBufferSize)
+	}
+	if err := validateCIDRs("ssrf.allow_cidrs", c.SSRF.AllowCIDRs); err != nil {
+		return err
+	}
+	if err := validateCIDRs("ssrf.deny_cidrs", c.SSRF.DenyCIDRs); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.VCR.Mode)) {
+	case "", "off", "record", "replay", "auto":
+	default:
+		return fmt.Errorf("trectacore: unsupported vcr.mode %q", c.VCR.Mode)
+	}
+
+	outboundNames := map[string]struct{}{
+		"block": {},
+	}
+	for i, ob := range c.Outbounds {
+		name := strings.TrimSpace(ob.Name)
+		if name == "" {
+			return fmt.Errorf("trectacore: outbounds[%d] requires a non-empty name", i)
+		}
+		if _, exists := outboundNames[name]; exists {
+			return fmt.Errorf("trectacore: duplicate outbound name %q", name)
+		}
+		outboundNames[name] = struct{}{}
+
+		if strings.EqualFold(ob.Type, "pool") {
+			if ob.Pool == nil || len(ob.Pool.Members) == 0 {
+				return fmt.Errorf("trectacore: pool outbound %q requires at least one member", name)
+			}
+			if !slices.Contains(validPoolStrategies, strings.ToLower(ob.Pool.Strategy)) {
+				return fmt.Errorf("trectacore: pool outbound %q has unknown strategy %q", name, ob.Pool.Strategy)
+			}
+		}
+		if strings.EqualFold(ob.Type, "chain") && len(ob.Chain) == 0 {
+			return fmt.Errorf("trectacore: chain outbound %q requires at least one hop", name)
+		}
+		if strings.EqualFold(ob.Type, "graph") {
+			if ob.Graph == nil || strings.TrimSpace(ob.Graph.Entry) == "" || len(ob.Graph.Nodes) == 0 {
+				return fmt.Errorf("trectacore: graph outbound %q requires entry and nodes", name)
+			}
+			if _, ok := ob.Graph.Nodes[ob.Graph.Entry]; !ok {
+				return fmt.Errorf("trectacore: graph outbound %q entry node %q does not exist", name, ob.Graph.Entry)
+			}
+		}
+	}
+
+	for i, ob := range c.Outbounds {
+		if ob.Pool != nil {
+			for _, member := range ob.Pool.Members {
+				if member == ob.Name {
+					return fmt.Errorf("trectacore: pool %q cannot reference itself", ob.Name)
+				}
+				if _, ok := outboundNames[member]; !ok {
+					return fmt.Errorf("trectacore: outbounds[%d] pool %q references unknown member %q", i, ob.Name, member)
+				}
+			}
+		}
+		for _, hop := range ob.Chain {
+			if hop == ob.Name {
+				return fmt.Errorf("trectacore: chain %q cannot reference itself", ob.Name)
+			}
+			if _, ok := outboundNames[hop]; !ok {
+				return fmt.Errorf("trectacore: outbounds[%d] chain %q references unknown hop %q", i, ob.Name, hop)
+			}
+		}
+		if ob.Graph != nil {
+			for nodeName, node := range ob.Graph.Nodes {
+				if node.Default != "" {
+					if _, ok := outboundNames[node.Default]; !ok {
+						return fmt.Errorf("trectacore: graph %q node %q default %q does not exist", ob.Name, nodeName, node.Default)
+					}
+				}
+				if node.Next != "" {
+					if _, ok := ob.Graph.Nodes[node.Next]; !ok {
+						return fmt.Errorf("trectacore: graph %q node %q next %q does not exist", ob.Name, nodeName, node.Next)
+					}
+				}
+				for _, r := range node.Rules {
+					if r.Outbound != "" {
+						if _, ok := outboundNames[r.Outbound]; !ok {
+							return fmt.Errorf("trectacore: graph %q node %q references unknown outbound %q", ob.Name, nodeName, r.Outbound)
+						}
+					}
+					if r.Next != "" {
+						if _, ok := ob.Graph.Nodes[r.Next]; !ok {
+							return fmt.Errorf("trectacore: graph %q node %q rule references unknown next node %q", ob.Name, nodeName, r.Next)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if c.DefaultOutbound != "" {
+		if _, ok := outboundNames[c.DefaultOutbound]; !ok {
+			return fmt.Errorf("trectacore: default_outbound %q does not exist", c.DefaultOutbound)
+		}
+	}
+
+	for i, r := range c.Routes {
+		if _, ok := outboundNames[r.Outbound]; !ok {
+			return fmt.Errorf("trectacore: routes[%d] references unknown outbound %q", i, r.Outbound)
+		}
+	}
+
+	for i, ln := range c.Listeners {
+		if strings.TrimSpace(ln.Listen) == "" {
+			return fmt.Errorf("trectacore: listeners[%d] requires listen address", i)
+		}
+		switch strings.ToLower(ln.Type) {
+		case "", "mixed", "http":
+		default:
+			return fmt.Errorf("trectacore: listeners[%d] has unsupported type %q", i, ln.Type)
+		}
+	}
+
+	return nil
+}
+
+func validateCIDRs(field string, raw []string) error {
+	for _, s := range raw {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
+			return fmt.Errorf("trectacore: invalid CIDR %q in %s: %w", s, field, err)
+		}
+	}
+	return nil
+}
