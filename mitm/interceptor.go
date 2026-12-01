@@ -1,0 +1,366 @@
+package mitm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const defaultMaxCaptureBytes = 64 * 1024
+
+// Exchange represents a single decrypted HTTP request/response pair observed
+// by the MITM interceptor.
+type Exchange struct {
+	ID          string
+	Method      string
+	URL         string
+	Host        string
+	ReqHeaders  http.Header
+	ReqBody     []byte
+	StatusCode  int
+	RespHeaders http.Header
+	RespBody    []byte
+	Duration    time.Duration
+	Subject     string
+	Timestamp   time.Time
+}
+
+// Config configures an Interceptor.
+type Config struct {
+	CA              *CA
+	BypassDomains   []string
+	BypassSuffixes  []string
+	MaxCaptureBytes int
+	OnExchange      func(Exchange)
+}
+
+// Interceptor handles HTTP CONNECT tunnels, performing TLS MITM decryption
+// when appropriate and transparent tunneling for bypassed or non-TLS traffic.
+type Interceptor struct {
+	ca              *CA
+	bypassDomains   map[string]struct{}
+	bypassSuffixes  []string
+	maxCaptureBytes int
+	onExchange      func(Exchange)
+	seq             atomic.Uint64
+}
+
+// NewInterceptor creates an Interceptor from Config.
+func NewInterceptor(cfg Config) *Interceptor {
+	domains := make(map[string]struct{}, len(cfg.BypassDomains))
+	for _, d := range cfg.BypassDomains {
+		if norm := normalizeMITMHost(d); norm != "" {
+			domains[norm] = struct{}{}
+		}
+	}
+
+	suffixes := make([]string, 0, len(cfg.BypassSuffixes))
+	for _, s := range cfg.BypassSuffixes {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		norm = strings.TrimSuffix(norm, ".")
+		norm = strings.TrimPrefix(norm, "*")
+		if norm != "" {
+			suffixes = append(suffixes, norm)
+		}
+	}
+
+	maxCap := cfg.MaxCaptureBytes
+	if maxCap <= 0 {
+		maxCap = defaultMaxCaptureBytes
+	}
+
+	return &Interceptor{
+		ca:              cfg.CA,
+		bypassDomains:   domains,
+		bypassSuffixes:  suffixes,
+		maxCaptureBytes: maxCap,
+		onExchange:      cfg.OnExchange,
+	}
+}
+
+// ShouldBypass reports whether host matches the configured bypass domains or suffixes.
+func (i *Interceptor) ShouldBypass(host string) bool {
+	if i == nil {
+		return true
+	}
+	norm := normalizeMITMHost(host)
+	if norm == "" {
+		return false
+	}
+	if _, ok := i.bypassDomains[norm]; ok {
+		return true
+	}
+	for _, suf := range i.bypassSuffixes {
+		if strings.HasPrefix(suf, ".") {
+			if strings.HasSuffix(norm, suf) || norm == suf[1:] {
+				return true
+			}
+		} else {
+			if norm == suf || strings.HasSuffix(norm, "."+suf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ServeConnect handles an HTTP CONNECT request. After sending 200 Connection
+// Established and hijacking the connection, it either tunnels transparently
+// (for bypassed hosts or non-TLS traffic) or performs TLS MITM and forwards
+// decrypted HTTP/1.1 requests through rt.
+func (i *Interceptor) ServeConnect(
+	w http.ResponseWriter,
+	r *http.Request,
+	dialUpstream func(ctx context.Context, network, addr string) (net.Conn, error),
+	rt http.RoundTripper,
+) {
+	targetAddr := r.Host
+	if targetAddr == "" && r.URL != nil {
+		targetAddr = r.URL.Host
+	}
+	if targetAddr == "" {
+		http.Error(w, "missing CONNECT target", http.StatusBadRequest)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+
+	rawConn, brw, err := hj.Hijack()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rawConn.Close()
+
+	if _, err := rawConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		return
+	}
+
+	// Wrap rawConn with brw.Reader so any already-buffered client bytes are preserved.
+	clientConn := &bufferedConn{
+		Conn: rawConn,
+		r:    brw.Reader,
+	}
+
+	host := normalizeMITMHost(targetAddr)
+	if i == nil || i.ca == nil || i.ShouldBypass(host) {
+		i.tunnel(r.Context(), clientConn, targetAddr, dialUpstream)
+		return
+	}
+
+	// Peek the first byte to detect TLS ClientHello (0x16).
+	firstByte, err := brw.Reader.Peek(1)
+	if err != nil || len(firstByte) == 0 || firstByte[0] != 0x16 {
+		i.tunnel(r.Context(), clientConn, targetAddr, dialUpstream)
+		return
+	}
+
+	tlsCfg := &tls.Config{
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			sni := host
+			if chi != nil && chi.ServerName != "" {
+				sni = chi.ServerName
+			}
+			return i.ca.CertForHost(sni)
+		},
+	}
+
+	tlsConn := tls.Server(clientConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+		return
+	}
+	defer tlsConn.Close()
+
+	i.serveHTTPSStream(r.Context(), tlsConn, targetAddr, host, r.Header.Get("X-Trecta-Subject"), rt)
+}
+
+func (i *Interceptor) tunnel(
+	ctx context.Context,
+	clientConn net.Conn,
+	targetAddr string,
+	dialUpstream func(ctx context.Context, network, addr string) (net.Conn, error),
+) {
+	if dialUpstream == nil {
+		return
+	}
+	upConn, err := dialUpstream(ctx, "tcp", targetAddr)
+	if err != nil {
+		return
+	}
+	defer upConn.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upConn, clientConn)
+		if cw, ok := upConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upConn)
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}
+
+func (i *Interceptor) serveHTTPSStream(
+	ctx context.Context,
+	tlsConn *tls.Conn,
+	targetAddr string,
+	host string,
+	subject string,
+	rt http.RoundTripper,
+) {
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+
+	br := bufio.NewReader(tlsConn)
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+
+		start := time.Now()
+		reqHost := req.Host
+		if reqHost == "" {
+			reqHost = targetAddr
+		}
+
+		outReq := req.Clone(ctx)
+		outReq.RequestURI = ""
+		outReq.URL.Scheme = "https"
+		outReq.URL.Host = reqHost
+
+		var reqCap *captureReadCloser
+		if req.Body != nil {
+			reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
+			outReq.Body = reqCap
+		}
+
+		resp, err := rt.RoundTrip(outReq)
+		if reqCap != nil {
+			_ = reqCap.Close()
+		}
+		if err != nil {
+			errResp := &http.Response{
+				StatusCode: http.StatusBadGateway,
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("mitm upstream error: " + err.Error())),
+				Close:      true,
+			}
+			_ = errResp.Write(tlsConn)
+			return
+		}
+
+		var respCap *captureReadCloser
+		if resp.Body != nil {
+			respCap = newCaptureReadCloser(resp.Body, i.maxCaptureBytes)
+			resp.Body = respCap
+		}
+
+		writeErr := resp.Write(tlsConn)
+		if respCap != nil {
+			_ = respCap.Close()
+		}
+
+		if i.onExchange != nil {
+			var reqBody, respBody []byte
+			if reqCap != nil {
+				reqBody = reqCap.Captured()
+			}
+			if respCap != nil {
+				respBody = respCap.Captured()
+			}
+			ex := Exchange{
+				ID:          fmt.Sprintf("ex-%d-%d", start.UnixNano(), i.seq.Add(1)),
+				Method:      req.Method,
+				URL:         outReq.URL.String(),
+				Host:        host,
+				ReqHeaders:  req.Header.Clone(),
+				ReqBody:     reqBody,
+				StatusCode:  resp.StatusCode,
+				RespHeaders: resp.Header.Clone(),
+				RespBody:    respBody,
+				Duration:    time.Since(start),
+				Subject:     subject,
+				Timestamp:   start,
+			}
+			i.onExchange(ex)
+		}
+
+		if writeErr != nil || req.Close || resp.Close || !req.ProtoAtLeast(1, 1) {
+			return
+		}
+	}
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+type captureReadCloser struct {
+	rc  io.ReadCloser
+	max int
+	buf bytes.Buffer
+}
+
+func newCaptureReadCloser(rc io.ReadCloser, max int) *captureReadCloser {
+	return &captureReadCloser{
+		rc:  rc,
+		max: max,
+	}
+}
+
+func (c *captureReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 && c.buf.Len() < c.max {
+		rem := c.max - c.buf.Len()
+		if n < rem {
+			rem = n
+		}
+		_, _ = c.buf.Write(p[:rem])
+	}
+	return n, err
+}
+
+func (c *captureReadCloser) Close() error {
+	if c.rc == nil {
+		return nil
+	}
+	return c.rc.Close()
+}
+
+func (c *captureReadCloser) Captured() []byte {
+	if c.buf.Len() == 0 {
+		return nil
+	}
+	return bytes.Clone(c.buf.Bytes())
+}
