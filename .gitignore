@@ -1,0 +1,23 @@
+# Go build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+
+# Go workspaces
+go.work
+go.work.sum
+
+# Mobile builds
+*.aar
+*.xcframework
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
