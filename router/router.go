@@ -1,0 +1,790 @@
+// Package router evaluates zero-trust subject egress policies and routes
+// outbound requests to named transports, proxy pools, or multi-hop DAG graphs.
+package router
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/process"
+)
+
+const maxGraphDepth = 64
+
+// ErrPolicyDenied is returned when a request violates a Subject's egress policy.
+var ErrPolicyDenied = errors.New("router: access denied by egress policy")
+
+// PortRange represents an inclusive TCP/UDP port range [Min, Max].
+type PortRange struct {
+	Min uint16
+	Max uint16
+}
+
+// SubjectPolicy defines zero-trust restrictions for a specific caller Subject ID.
+type SubjectPolicy struct {
+	ID           string
+	AllowDomains []string
+	AllowPorts   []uint16
+	AllowMethods []string
+}
+
+// RuleSpec pairs matching predicates with a target outbound name and optional
+// next DAG node transition.
+type RuleSpec struct {
+	Subjects       []string
+	SubjectTags    map[string]string
+	Protocols      []string
+	Networks       []string
+	ExactDomains   []string
+	DomainSuffix   []string
+	DomainKeywords []string
+	DomainRegex    []string
+	DestCIDRs      []string
+	ClientCIDRs    []string
+	Ports          []uint16
+	PortRanges     []PortRange
+	Methods        []string
+	URLRegex       []string
+	PathPrefixes   []string
+	Headers        map[string]string
+	QueryParams    map[string]string
+	ProcessNames   []string
+	ProcessPaths   []string
+	AllOf          []RuleSpec
+	AnyOf          []RuleSpec
+	Not            *RuleSpec
+	Outbound       string
+	Next           string
+
+	compiled *compiledRule
+}
+
+// Input holds normalized attributes used for authorization and routing.
+type Input struct {
+	Subject  pipeline.Subject
+	Host     string
+	Port     uint16
+	Method   string
+	Protocol string
+	Network  string
+	DestIP   netip.Addr
+	URL      string
+	Path     string
+	Headers  http.Header
+	ClientIP netip.Addr
+	Process  process.Info
+}
+
+// GraphNode represents a single routing decision node in a routing DAG.
+type GraphNode struct {
+	Name    string
+	Rules   []RuleSpec
+	Default string
+	Next    string
+}
+
+// Graph evaluates a directed acyclic graph of GraphNodes to resolve an ordered
+// list of outbound hops.
+type Graph struct {
+	Entry string
+	Nodes map[string]GraphNode
+}
+
+// Router performs fast, immutable policy authorization and rule matching.
+type Router struct {
+	subjects        map[string]SubjectPolicy
+	rules           []RuleSpec
+	defaultOutbound string
+}
+
+type compiledKV struct {
+	key   string
+	exact string
+	re    *regexp.Regexp
+}
+
+type compiledPathPat struct {
+	wildcard string
+	re       *regexp.Regexp
+}
+
+type compiledRule struct {
+	subjects       []string
+	subjectTags    map[string]string
+	protocols      []string
+	networks       []string
+	exactDomains   []string
+	domainSuffix   []string
+	domainKeywords []string
+	domainRegex    []*regexp.Regexp
+	destCIDRs      []netip.Prefix
+	clientCIDRs    []netip.Prefix
+	ports          []uint16
+	portRanges     []PortRange
+	methods        []string
+	urlRegex       []*regexp.Regexp
+	pathPrefixes   []string
+	headers        []compiledKV
+	queryParams    []compiledKV
+	processNames   []string
+	processPaths   []compiledPathPat
+	allOf          []*compiledRule
+	anyOf          []*compiledRule
+	not            *compiledRule
+}
+
+// New compiles subject policies and route rules into an immutable Router.
+func New(subjects []SubjectPolicy, rules []RuleSpec, defaultOutbound string) *Router {
+	if defaultOutbound == "" {
+		defaultOutbound = "direct"
+	}
+	subjMap := make(map[string]SubjectPolicy, len(subjects))
+	for _, s := range subjects {
+		p := SubjectPolicy{
+			ID:           s.ID,
+			AllowDomains: normalizePatterns(s.AllowDomains),
+			AllowPorts:   slices.Clone(s.AllowPorts),
+			AllowMethods: normalizeUpper(s.AllowMethods),
+		}
+		subjMap[s.ID] = p
+	}
+
+	compiled := make([]RuleSpec, len(rules))
+	for i, r := range rules {
+		cr := compileRule(r)
+		rCopy := r
+		rCopy.Subjects = slices.Clone(r.Subjects)
+		rCopy.SubjectTags = maps.Clone(r.SubjectTags)
+		rCopy.Protocols = normalizeLower(r.Protocols)
+		rCopy.Networks = normalizeLower(r.Networks)
+		rCopy.ExactDomains = normalizeLower(r.ExactDomains)
+		rCopy.DomainSuffix = normalizePatterns(r.DomainSuffix)
+		rCopy.Ports = slices.Clone(r.Ports)
+		rCopy.PortRanges = slices.Clone(r.PortRanges)
+		rCopy.Methods = normalizeUpper(r.Methods)
+		rCopy.compiled = cr
+		compiled[i] = rCopy
+	}
+
+	return &Router{
+		subjects:        subjMap,
+		rules:           compiled,
+		defaultOutbound: defaultOutbound,
+	}
+}
+
+func compileRule(r RuleSpec) *compiledRule {
+	if r.compiled != nil {
+		return r.compiled
+	}
+	cr := &compiledRule{
+		subjects:       slices.Clone(r.Subjects),
+		subjectTags:    maps.Clone(r.SubjectTags),
+		protocols:      normalizeSimpleLower(r.Protocols),
+		networks:       normalizeSimpleLower(r.Networks),
+		exactDomains:   normalizeLower(r.ExactDomains),
+		domainSuffix:   normalizePatterns(r.DomainSuffix),
+		domainKeywords: normalizeSimpleLower(r.DomainKeywords),
+		domainRegex:    compileRegexes(r.DomainRegex),
+		destCIDRs:      compileCIDRs(r.DestCIDRs),
+		clientCIDRs:    compileCIDRs(r.ClientCIDRs),
+		ports:          slices.Clone(r.Ports),
+		portRanges:     slices.Clone(r.PortRanges),
+		methods:        normalizeUpper(r.Methods),
+		urlRegex:       compileRegexes(r.URLRegex),
+		pathPrefixes:   slices.Clone(r.PathPrefixes),
+		headers:        compileKVMap(r.Headers),
+		queryParams:    compileKVMap(r.QueryParams),
+		processNames:   normalizeSimpleLower(r.ProcessNames),
+		processPaths:   compilePathPatterns(r.ProcessPaths),
+	}
+	if len(r.AllOf) > 0 {
+		cr.allOf = make([]*compiledRule, len(r.AllOf))
+		for i, sub := range r.AllOf {
+			cr.allOf[i] = compileRule(sub)
+		}
+	}
+	if len(r.AnyOf) > 0 {
+		cr.anyOf = make([]*compiledRule, len(r.AnyOf))
+		for i, sub := range r.AnyOf {
+			cr.anyOf[i] = compileRule(sub)
+		}
+	}
+	if r.Not != nil {
+		cr.not = compileRule(*r.Not)
+	}
+	return cr
+}
+
+// Authorize checks whether the caller's Subject policy permits the destination host, port, and method.
+func (r *Router) Authorize(in Input) error {
+	if r == nil || in.Subject.ID == "" {
+		return nil
+	}
+	policy, ok := r.subjects[in.Subject.ID]
+	if !ok {
+		return nil
+	}
+
+	host := normalizeHost(in.Host)
+	if len(policy.AllowDomains) > 0 {
+		allowed := false
+		for _, pat := range policy.AllowDomains {
+			if matchDomainPattern(host, pat) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("%w: subject %q cannot access domain %q", ErrPolicyDenied, in.Subject.ID, host)
+		}
+	}
+
+	if len(policy.AllowPorts) > 0 && in.Port != 0 && !slices.Contains(policy.AllowPorts, in.Port) {
+		return fmt.Errorf("%w: subject %q cannot access port %d", ErrPolicyDenied, in.Subject.ID, in.Port)
+	}
+
+	if len(policy.AllowMethods) > 0 && in.Method != "" {
+		method := strings.ToUpper(in.Method)
+		if !slices.Contains(policy.AllowMethods, method) {
+			return fmt.Errorf("%w: subject %q cannot use method %s", ErrPolicyDenied, in.Subject.ID, method)
+		}
+	}
+
+	return nil
+}
+
+// Match returns the first matching outbound name, falling back to a Subject's
+// requested pool tag (if valid in validOutbounds) or DefaultOutbound.
+func (r *Router) Match(in Input, validOutbounds map[string]struct{}) string {
+	if r == nil {
+		return "direct"
+	}
+	ctx := prepareMatchInput(in)
+
+	for _, rule := range r.rules {
+		if matchesCompiledRule(compileRule(rule), ctx) {
+			return rule.Outbound
+		}
+	}
+
+	if in.Subject.Pool != "" {
+		if _, ok := validOutbounds[in.Subject.Pool]; ok {
+			return in.Subject.Pool
+		}
+	}
+
+	return r.defaultOutbound
+}
+
+// Resolve evaluates the Graph DAG starting at g.Entry and returns the ordered
+// list of outbound hop names, detecting cycles and enforcing max depth.
+func (g *Graph) Resolve(in Input, validOutbounds map[string]struct{}) ([]string, error) {
+	if g == nil || g.Entry == "" {
+		return nil, errors.New("router: empty graph or entry node")
+	}
+	if len(g.Nodes) == 0 {
+		return nil, errors.New("router: graph has no nodes")
+	}
+
+	ctx := prepareMatchInput(in)
+	visited := make(map[string]bool, len(g.Nodes))
+	hops := make([]string, 0, 4)
+
+	cur := g.Entry
+	for depth := 0; cur != ""; depth++ {
+		if depth >= maxGraphDepth {
+			return nil, fmt.Errorf("router: graph max depth (%d) exceeded", maxGraphDepth)
+		}
+		if visited[cur] {
+			return nil, fmt.Errorf("router: cycle detected at node %q", cur)
+		}
+		node, ok := g.Nodes[cur]
+		if !ok {
+			return nil, fmt.Errorf("router: graph node %q not found", cur)
+		}
+		visited[cur] = true
+
+		matched := false
+		var nextNode string
+		for _, rule := range node.Rules {
+			if matchesCompiledRule(compileRule(rule), ctx) {
+				matched = true
+				if rule.Outbound != "" {
+					if validOutbounds != nil {
+						if _, valid := validOutbounds[rule.Outbound]; !valid {
+							return nil, fmt.Errorf("router: unknown outbound %q in node %q", rule.Outbound, cur)
+						}
+					}
+					hops = append(hops, rule.Outbound)
+				}
+				if rule.Next != "" {
+					nextNode = rule.Next
+				} else {
+					nextNode = node.Next
+				}
+				break
+			}
+		}
+
+		if !matched {
+			outbound := node.Default
+			if outbound == "" && in.Subject.Pool != "" && validOutbounds != nil {
+				if _, valid := validOutbounds[in.Subject.Pool]; valid {
+					outbound = in.Subject.Pool
+				}
+			}
+			if outbound != "" {
+				if validOutbounds != nil {
+					if _, valid := validOutbounds[outbound]; !valid {
+						return nil, fmt.Errorf("router: unknown default outbound %q in node %q", outbound, cur)
+					}
+				}
+				hops = append(hops, outbound)
+			}
+			nextNode = node.Next
+		}
+
+		cur = nextNode
+	}
+
+	return hops, nil
+}
+
+type matchInput struct {
+	subjectID   string
+	subjectTags map[string]string
+	host        string
+	port        uint16
+	method      string
+	protocol    string
+	network     string
+	destIP      netip.Addr
+	clientIP    netip.Addr
+	rawURL      string
+	path        string
+	headers     http.Header
+	query       url.Values
+	queryParsed bool
+	procName    string
+	procPath    string
+}
+
+func prepareMatchInput(in Input) *matchInput {
+	destIP := in.DestIP
+	if destIP.IsValid() && destIP.Is4In6() {
+		destIP = destIP.Unmap()
+	}
+	clientIP := in.ClientIP
+	if clientIP.IsValid() && clientIP.Is4In6() {
+		clientIP = clientIP.Unmap()
+	}
+
+	path := in.Path
+	if path == "" && in.URL != "" {
+		if u, err := url.Parse(in.URL); err == nil {
+			path = u.Path
+		}
+	}
+
+	return &matchInput{
+		subjectID:   in.Subject.ID,
+		subjectTags: in.Subject.Tags,
+		host:        normalizeHost(in.Host),
+		port:        in.Port,
+		method:      strings.ToUpper(in.Method),
+		protocol:    strings.ToLower(strings.TrimSpace(in.Protocol)),
+		network:     strings.ToLower(strings.TrimSpace(in.Network)),
+		destIP:      destIP,
+		clientIP:    clientIP,
+		rawURL:      in.URL,
+		path:        path,
+		headers:     in.Headers,
+		procName:    strings.ToLower(in.Process.Name),
+		procPath:    in.Process.Path,
+	}
+}
+
+func (m *matchInput) getQuery() url.Values {
+	if !m.queryParsed {
+		m.queryParsed = true
+		raw := m.rawURL
+		if raw == "" && strings.Contains(m.path, "?") {
+			raw = m.path
+		}
+		if raw != "" {
+			if u, err := url.Parse(raw); err == nil {
+				m.query = u.Query()
+			}
+		}
+	}
+	return m.query
+}
+
+func matchesCompiledRule(rule *compiledRule, in *matchInput) bool {
+	if len(rule.subjects) > 0 && !slices.Contains(rule.subjects, in.subjectID) {
+		return false
+	}
+	if len(rule.subjectTags) > 0 {
+		for k, v := range rule.subjectTags {
+			if in.subjectTags == nil || in.subjectTags[k] != v {
+				return false
+			}
+		}
+	}
+	if len(rule.protocols) > 0 && !slices.Contains(rule.protocols, in.protocol) {
+		return false
+	}
+	if len(rule.networks) > 0 && !slices.Contains(rule.networks, in.network) {
+		return false
+	}
+	if len(rule.methods) > 0 && !slices.Contains(rule.methods, in.method) {
+		return false
+	}
+	if len(rule.ports) > 0 || len(rule.portRanges) > 0 {
+		portMatched := slices.Contains(rule.ports, in.port)
+		if !portMatched {
+			for _, pr := range rule.portRanges {
+				if in.port >= pr.Min && in.port <= pr.Max {
+					portMatched = true
+					break
+				}
+			}
+		}
+		if !portMatched {
+			return false
+		}
+	}
+	if len(rule.exactDomains) > 0 && !slices.Contains(rule.exactDomains, in.host) {
+		return false
+	}
+	if len(rule.domainSuffix) > 0 {
+		matched := false
+		for _, pat := range rule.domainSuffix {
+			if matchDomainPattern(in.host, pat) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.domainKeywords) > 0 {
+		matched := false
+		for _, kw := range rule.domainKeywords {
+			if kw != "" && strings.Contains(in.host, kw) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.domainRegex) > 0 {
+		if !matchAnyRegex(rule.domainRegex, in.host) {
+			return false
+		}
+	}
+	if len(rule.destCIDRs) > 0 {
+		if !matchAnyCIDR(rule.destCIDRs, in.destIP) {
+			return false
+		}
+	}
+	if len(rule.clientCIDRs) > 0 {
+		if !matchAnyCIDR(rule.clientCIDRs, in.clientIP) {
+			return false
+		}
+	}
+	if len(rule.urlRegex) > 0 {
+		if !matchAnyRegex(rule.urlRegex, in.rawURL) {
+			return false
+		}
+	}
+	if len(rule.pathPrefixes) > 0 {
+		matched := false
+		for _, p := range rule.pathPrefixes {
+			if strings.HasPrefix(in.path, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.headers) > 0 {
+		if in.headers == nil {
+			return false
+		}
+		for _, kv := range rule.headers {
+			vals := in.headers.Values(kv.key)
+			if len(vals) == 0 || !matchAnyKVValue(vals, kv) {
+				return false
+			}
+		}
+	}
+	if len(rule.queryParams) > 0 {
+		q := in.getQuery()
+		if len(q) == 0 {
+			return false
+		}
+		for _, kv := range rule.queryParams {
+			vals, ok := q[kv.key]
+			if !ok || len(vals) == 0 || !matchAnyKVValue(vals, kv) {
+				return false
+			}
+		}
+	}
+	if len(rule.processNames) > 0 {
+		if in.procName == "" {
+			return false
+		}
+		matched := false
+		for _, pat := range rule.processNames {
+			if matchWildcard(in.procName, pat) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.processPaths) > 0 {
+		if in.procPath == "" {
+			return false
+		}
+		lowerPath := strings.ToLower(in.procPath)
+		matched := false
+		for _, pat := range rule.processPaths {
+			if pat.re != nil {
+				if pat.re.MatchString(in.procPath) {
+					matched = true
+					break
+				}
+			} else if matchWildcard(lowerPath, pat.wildcard) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.allOf) > 0 {
+		for _, sub := range rule.allOf {
+			if !matchesCompiledRule(sub, in) {
+				return false
+			}
+		}
+	}
+	if len(rule.anyOf) > 0 {
+		matched := false
+		for _, sub := range rule.anyOf {
+			if matchesCompiledRule(sub, in) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if rule.not != nil {
+		if matchesCompiledRule(rule.not, in) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func matchAnyRegex(res []*regexp.Regexp, s string) bool {
+	for _, re := range res {
+		if re != nil && re.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAnyCIDR(prefixes []netip.Prefix, ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	for _, p := range prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAnyKVValue(vals []string, kv compiledKV) bool {
+	for _, v := range vals {
+		if kv.re != nil {
+			if kv.re.MatchString(v) {
+				return true
+			}
+		} else if v == kv.exact {
+			return true
+		}
+	}
+	return false
+}
+
+// matchWildcard performs glob-style '*' matching on s against pattern.
+func matchWildcard(s, pattern string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if !strings.Contains(pattern, "*") {
+		return s == pattern
+	}
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for i := 1; i < len(parts)-1; i++ {
+		idx := strings.Index(s, parts[i])
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(parts[i]):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
+}
+
+func compileRegexes(patterns []string) []*regexp.Regexp {
+	if len(patterns) == 0 {
+		return nil
+	}
+	out := make([]*regexp.Regexp, 0, len(patterns))
+	for _, p := range patterns {
+		if re, err := regexp.Compile(p); err == nil {
+			out = append(out, re)
+		}
+	}
+	return out
+}
+
+func compileCIDRs(cidrs []string) []netip.Prefix {
+	if len(cidrs) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if p, err := netip.ParsePrefix(c); err == nil {
+			out = append(out, p)
+		} else if addr, err := netip.ParseAddr(c); err == nil {
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out
+}
+
+func compileKVMap(m map[string]string) []compiledKV {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]compiledKV, 0, len(m))
+	for k, v := range m {
+		kv := compiledKV{key: k}
+		if strings.HasPrefix(v, "~") {
+			if re, err := regexp.Compile(v[1:]); err == nil {
+				kv.re = re
+			} else {
+				kv.exact = v
+			}
+		} else {
+			kv.exact = v
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func compilePathPatterns(patterns []string) []compiledPathPat {
+	if len(patterns) == 0 {
+		return nil
+	}
+	out := make([]compiledPathPat, 0, len(patterns))
+	for _, p := range patterns {
+		if strings.HasPrefix(p, "~") {
+			if re, err := regexp.Compile(p[1:]); err == nil {
+				out = append(out, compiledPathPat{re: re})
+				continue
+			}
+		}
+		out = append(out, compiledPathPat{wildcard: strings.ToLower(p)})
+	}
+	return out
+}
+
+func matchDomainPattern(host, pattern string) bool {
+	if host == "" || pattern == "" {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(pattern, "*."):
+		suffix := pattern[1:] // ".example.com"
+		return strings.HasSuffix(host, suffix) || host == pattern[2:]
+	case strings.HasPrefix(pattern, "."):
+		return strings.HasSuffix(host, pattern) || host == pattern[1:]
+	default:
+		return host == pattern
+	}
+}
+
+func normalizeHost(h string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func normalizeLower(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = normalizeHost(s)
+	}
+	return out
+}
+
+func normalizeSimpleLower(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.ToLower(strings.TrimSpace(s))
+	}
+	return out
+}
+
+func normalizePatterns(in []string) []string {
+	return normalizeLower(in)
+}
+
+func normalizeUpper(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.ToUpper(strings.TrimSpace(s))
+	}
+	return out
+}
