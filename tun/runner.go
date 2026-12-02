@@ -33,6 +33,7 @@ type Config struct {
 	MTU           int
 	Addr          string
 	DNS           string
+	TUNFD         int
 	ExcludeCIDRs  []string
 	BypassDomains []string
 	FakeIPPrefix  string
@@ -58,6 +59,7 @@ func (c Config) withDefaults() Config {
 type Runner struct {
 	cfg     Config
 	backend Backend
+	fromFD  bool
 
 	mu        sync.Mutex
 	dev       wgtun.Device
@@ -81,6 +83,28 @@ func NewRunner(cfg Config, backend Backend) (*Runner, error) {
 	return &Runner{
 		cfg:     cfg,
 		backend: backend,
+	}, nil
+}
+
+// NewRunnerFromFD creates a TUN Runner wrapping an existing TUN file descriptor
+// (e.g., from Android VpnService.Builder.establish().detachFd()).
+// OS device/route/DNS configuration and cleanup are skipped when using an external FD.
+func NewRunnerFromFD(fd int, cfg Config, backend Backend) (*Runner, error) {
+	if backend == nil {
+		return nil, errors.New("tun: Backend is required")
+	}
+	if fd < 0 {
+		return nil, fmt.Errorf("tun: invalid file descriptor %d", fd)
+	}
+	if err := checkTUNFDSupported(); err != nil {
+		return nil, err
+	}
+	cfg = cfg.withDefaults()
+	cfg.TUNFD = fd
+	return &Runner{
+		cfg:     cfg,
+		backend: backend,
+		fromFD:  true,
 	}, nil
 }
 
@@ -125,13 +149,20 @@ func (r *Runner) Start(ctx context.Context) error {
 		return err
 	}
 
-	if _, err := ensureWintun(ctx); err != nil {
-		return err
-	}
-
-	dev, err := wgtun.CreateTUN(cfgCopy.Name, cfgCopy.MTU)
-	if err != nil {
-		return fmt.Errorf("tun: create TUN %q: %w", cfgCopy.Name, err)
+	var dev wgtun.Device
+	if r.fromFD {
+		dev, err = createTUNFromFD(cfgCopy.TUNFD, cfgCopy.MTU)
+		if err != nil {
+			return err
+		}
+	} else {
+		if _, err := ensureWintun(ctx); err != nil {
+			return err
+		}
+		dev, err = wgtun.CreateTUN(cfgCopy.Name, cfgCopy.MTU)
+		if err != nil {
+			return fmt.Errorf("tun: create TUN %q: %w", cfgCopy.Name, err)
+		}
 	}
 
 	ifname, err := dev.Name()
@@ -139,9 +170,11 @@ func (r *Runner) Start(ctx context.Context) error {
 		ifname = cfgCopy.Name
 	}
 
-	if err := configureDevice(ifname, cfgCopy); err != nil {
-		_ = dev.Close()
-		return err
+	if !r.fromFD {
+		if err := configureDevice(ifname, cfgCopy); err != nil {
+			_ = dev.Close()
+			return err
+		}
 	}
 
 	linkEP := channel.New(channelQueue, uint32(cfgCopy.MTU), "")
@@ -154,7 +187,9 @@ func (r *Runner) Start(ctx context.Context) error {
 		SelfPID:      uint32(os.Getpid()),
 	})
 	if err != nil {
-		cleanupDevice(ifname, cfgCopy)
+		if !r.fromFD {
+			cleanupDevice(ifname, cfgCopy)
+		}
 		linkEP.Close()
 		_ = dev.Close()
 		return err
@@ -231,7 +266,7 @@ func (r *Runner) Close() error {
 			_ = st.Close()
 		}
 		r.wg.Wait()
-		if started {
+		if started && !r.fromFD {
 			cleanupDevice(ifname, r.cfg)
 		}
 	})

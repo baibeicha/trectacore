@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -532,4 +533,50 @@ func buildUDPIPv4Packet(src, dst netip.Addr, srcPort, dstPort uint16, payload []
 	xsum = checksum.Checksum(pkt[header.IPv4MinimumSize:], xsum)
 	u.SetChecksum(^xsum)
 	return pkt
+}
+
+func TestNewRunnerFromFDValidationAndCloseSafety(t *testing.T) {
+	if _, err := NewRunnerFromFD(10, Config{}, nil); err == nil {
+		t.Fatal("expected error when backend is nil")
+	}
+	if _, err := NewRunnerFromFD(-1, Config{}, &mockBackend{}); err == nil {
+		t.Fatal("expected error for negative fd")
+	}
+
+	r, err := NewRunnerFromFD(10, Config{MTU: 1420}, &mockBackend{})
+	if runtime.GOOS == "windows" {
+		if err == nil {
+			t.Fatal("expected unsupported error on Windows for fd >= 0")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("NewRunnerFromFD: %v", err)
+	}
+	if !r.fromFD {
+		t.Fatal("expected fromFD=true")
+	}
+	if r.cfg.TUNFD != 10 {
+		t.Fatalf("expected TUNFD=10, got %d", r.cfg.TUNFD)
+	}
+	if r.cfg.MTU != 1420 {
+		t.Fatalf("expected MTU=1420, got %d", r.cfg.MTU)
+	}
+
+	// Concurrent Close calls must be race-free and idempotent.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := r.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := r.Start(context.Background()); err == nil {
+		t.Fatal("expected Start after Close to fail")
+	}
 }
