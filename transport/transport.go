@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/baibeicha/trectacore/dns"
@@ -37,6 +38,7 @@ type Spec struct {
 	InsecureSkipVerify bool
 	Timeout            time.Duration
 	Guard              *ssrf.Guard
+	Control            func(network, address string, c syscall.RawConn) error
 	Resolver           dns.Resolver
 }
 
@@ -70,7 +72,9 @@ func NewDirectDialer(spec Spec) (*DirectDialer, error) {
 		KeepAlive: 30 * time.Second,
 		LocalAddr: localAddr,
 	}
-	if spec.Guard != nil {
+	if spec.Control != nil {
+		d.Control = spec.Control
+	} else if spec.Guard != nil {
 		d.Control = spec.Guard.DialerControl()
 	}
 

@@ -703,3 +703,42 @@ func TestEngineChaosVCRAndMITM(t *testing.T) {
 		},
 	}
 }
+
+func TestEngineDialTargetPacketPoliciesAndBypassIfIndex(t *testing.T) {
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "my-http", Type: "http", Addr: "127.0.0.1:8080"},
+		{Name: "direct", Type: "direct"},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{Match: trectacore.MatchRule{Ports: []uint16{5353}}, Outbound: "block"},
+		{Match: trectacore.MatchRule{ExactDomains: []string{"direct.udp.test"}}, Outbound: "direct"},
+	}
+	cfg.DefaultOutbound = "my-http"
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New engine: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	// HTTP proxy outbounds must reject raw UDP so QUIC/apps cleanly fall back to TCP.
+	if _, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "api.ipify.org:443"); !errors.Is(err, trectacore.ErrUDPUnsupported) {
+		t.Fatalf("expected ErrUDPUnsupported on http outbound, got %v", err)
+	}
+
+	// Blocked UDP route must return ErrOutboundBlocked.
+	if _, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "1.2.3.4:5353"); !errors.Is(err, trectacore.ErrOutboundBlocked) {
+		t.Fatalf("expected ErrOutboundBlocked, got %v", err)
+	}
+
+	// Direct UDP bound via physical interface index (if present) must open cleanly.
+	if idx := trectacore.DetectPhysicalIfIndex(); idx != 0 {
+		eng.SetBypassIfIndex(idx)
+	}
+	pc, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "direct.udp.test:8443")
+	if err != nil {
+		t.Fatalf("direct DialTargetPacket failed: %v", err)
+	}
+	_ = pc.Close()
+}

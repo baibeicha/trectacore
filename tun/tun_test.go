@@ -431,3 +431,105 @@ func TestFakeIPReservedAndResolveTUNAddresses(t *testing.T) {
 		t.Fatalf("allocated IP %v must not collide with adapter (%v) or DNS (%v)", allocated, prefix.Addr(), dnsIP)
 	}
 }
+
+func TestStackDropsNonRoutableAndHonorsTargetPacketErrors(t *testing.T) {
+	if !isNonRoutableDst(netip.MustParseAddr("224.0.0.251")) {
+		t.Fatal("expected mDNS multicast to be filtered")
+	}
+	if !isNonRoutableDst(netip.MustParseAddr("255.255.255.255")) {
+		t.Fatal("expected broadcast to be filtered")
+	}
+	if !isNonRoutableDst(netip.MustParseAddr("127.0.0.1")) {
+		t.Fatal("expected loopback to be filtered")
+	}
+	if isNonRoutableDst(netip.MustParseAddr("198.18.0.6")) {
+		t.Fatal("did not expect Fake-IP to be treated as non-routable")
+	}
+
+	ep := channel.New(32, 1500, "")
+	defer ep.Close()
+	called := make(chan string, 1)
+	tb := &targetMockBackend{
+		mockBackend: &mockBackend{},
+		onPacket: func(addr string) (net.PacketConn, error) {
+			called <- addr
+			return nil, errors.New("udp unsupported")
+		},
+	}
+	fip, _ := NewFakeIPPool(FakeIPConfig{Prefix: netip.MustParsePrefix("198.18.0.0/15")})
+	fakeIP, _ := fip.Allocate("quic.trecta.test")
+
+	st, err := NewStack(StackConfig{
+		LinkEndpoint: ep,
+		Backend:      tb,
+		FakeIP:       fip,
+		UDPTimeout:   100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewStack: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Inject multicast UDP packet (224.0.0.251:5353) -> must be dropped without hitting Backend.
+	mcast := buildUDPIPv4Packet(netip.MustParseAddr("198.18.0.1"), netip.MustParseAddr("224.0.0.251"), 5555, 5353, []byte("mdns"))
+	pb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(mcast)})
+	ep.InjectInbound(ipv4.ProtocolNumber, pb)
+	pb.DecRef()
+
+	// Inject QUIC packet to Fake-IP -> should hit DialTargetPacket with resolved domain, fail immediately, and decrement udpActive.
+	quic := buildUDPIPv4Packet(netip.MustParseAddr("198.18.0.1"), fakeIP, 5556, 443, []byte("quic"))
+	pb2 := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(quic)})
+	ep.InjectInbound(ipv4.ProtocolNumber, pb2)
+	pb2.DecRef()
+
+	select {
+	case addr := <-called:
+		if addr != "quic.trecta.test:443" {
+			t.Fatalf("DialTargetPacket got %q, want quic.trecta.test:443", addr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DialTargetPacket")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for st.udpActive.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.udpActive.Load() != 0 {
+		t.Fatalf("expected udpActive=0 after error exit, got %d", st.udpActive.Load())
+	}
+}
+
+type targetMockBackend struct {
+	*mockBackend
+	onPacket func(addr string) (net.PacketConn, error)
+}
+
+func (t *targetMockBackend) DialTargetPacket(_ context.Context, _ pipeline.Subject, addr string) (net.PacketConn, error) {
+	return t.onPacket(addr)
+}
+
+func buildUDPIPv4Packet(src, dst netip.Addr, srcPort, dstPort uint16, payload []byte) []byte {
+	totalLen := header.IPv4MinimumSize + header.UDPMinimumSize + len(payload)
+	pkt := make([]byte, totalLen)
+	ip := header.IPv4(pkt)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(udp.ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	u := header.UDP(pkt[header.IPv4MinimumSize:])
+	u.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(header.UDPMinimumSize + len(payload)),
+	})
+	copy(pkt[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := header.PseudoHeaderChecksum(udp.ProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(header.UDPMinimumSize+len(payload)))
+	xsum = checksum.Checksum(pkt[header.IPv4MinimumSize:], xsum)
+	u.SetChecksum(^xsum)
+	return pkt
+}

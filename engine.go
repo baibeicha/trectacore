@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/baibeicha/trectacore/chaos"
@@ -37,6 +38,8 @@ var (
 	ErrEngineClosed = errors.New("trectacore: engine is closed")
 	// ErrOutboundBlocked is returned when a route or policy resolves to "block".
 	ErrOutboundBlocked = errors.New("trectacore: request blocked by policy")
+	// ErrUDPUnsupported is returned when an outbound does not relay raw UDP packets.
+	ErrUDPUnsupported = errors.New("trectacore: outbound transport does not support UDP")
 )
 
 type ctxKeySubject struct{}
@@ -206,6 +209,7 @@ type Engine struct {
 	blockedReqs atomic.Int64
 	reloadCount atomic.Int64
 	reqSeq      atomic.Uint64
+	bypassIfIdx atomic.Uint32
 
 	closed    atomic.Bool
 	mu        sync.Mutex
@@ -240,7 +244,7 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		}
 	}
 
-	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push)
+	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push, e.dialerControl)
 	if err != nil {
 		e.hub.Close()
 		return nil, err
@@ -249,13 +253,31 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 	return e, nil
 }
 
+// SetVCRStore attaches or replaces the external VCR store used on future reloads.
+func (e *Engine) SetVCRStore(store vcr.Store) {
+	e.mu.Lock()
+	e.vcrStore = store
+	e.mu.Unlock()
+}
+
+// SetMITMCA attaches or replaces the Root CA used when MITM is enabled on reload.
+func (e *Engine) SetMITMCA(ca *mitm.CA) {
+	e.mu.Lock()
+	e.mitmCA = ca
+	e.mu.Unlock()
+}
+
 // Reload validates cfg and atomically swaps the active router, SSRF guard, and outbounds
 // without interrupting in-flight requests or connections.
 func (e *Engine) Reload(cfg *Config) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push)
+	e.mu.Lock()
+	vcrStore := e.vcrStore
+	mitmCA := e.mitmCA
+	e.mu.Unlock()
+	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, e.captures.push, e.dialerControl)
 	if err != nil {
 		return err
 	}
@@ -424,7 +446,7 @@ func (e *Engine) DialTarget(ctx context.Context, subj pipeline.Subject, network,
 }
 
 // DialPacket implements inbound.Backend for SOCKS5 UDP ASSOCIATE relays.
-func (e *Engine) DialPacket(_ context.Context, subj pipeline.Subject) (net.PacketConn, error) {
+func (e *Engine) DialPacket(ctx context.Context, subj pipeline.Subject) (net.PacketConn, error) {
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
@@ -432,7 +454,90 @@ func (e *Engine) DialPacket(_ context.Context, subj pipeline.Subject) (net.Packe
 	if err := st.router.Authorize(router.Input{Subject: subj}); err != nil {
 		return nil, err
 	}
-	return net.ListenPacket("udp", ":0")
+	lc := net.ListenConfig{Control: e.packetListenControl()}
+	return lc.ListenPacket(ctx, "udp", ":0")
+}
+
+// DialTargetPacket implements tun.TargetPacketBackend, routing UDP flows through
+// matching SOCKS5/direct outbounds and refusing raw UDP on HTTP-only proxies.
+func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, addr string) (net.PacketConn, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("trectacore: invalid udp address %q: %w", addr, err)
+	}
+	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+	in := buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
+
+	st := e.state.Load()
+	if err := st.router.Authorize(in); err != nil {
+		return nil, err
+	}
+	outboundName := st.router.Match(in, st.validOutbounds)
+	if outboundName == "block" {
+		return nil, ErrOutboundBlocked
+	}
+	if obCfg, ok := st.outboundCfgs[outboundName]; ok {
+		switch strings.ToLower(obCfg.Type) {
+		case "direct":
+			if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil && st.guard != nil {
+				if err := st.guard.CheckAddr(ip); err != nil {
+					return nil, err
+				}
+			}
+			lc := net.ListenConfig{Control: e.packetListenControl()}
+			return lc.ListenPacket(ctx, "udp", ":0")
+		case "socks5":
+			if d, ok := st.rawOutbounds[outboundName].(*socks5.Dialer); ok {
+				return d.UDPAssociate(ctx)
+			}
+		}
+	}
+	if d, ok := st.rawOutbounds[outboundName].(*socks5.Dialer); ok {
+		return d.UDPAssociate(ctx)
+	}
+	if outboundName == "direct" {
+		lc := net.ListenConfig{Control: e.packetListenControl()}
+		return lc.ListenPacket(ctx, "udp", ":0")
+	}
+	return nil, fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
+}
+
+func (e *Engine) packetListenControl() func(network, address string, c syscall.RawConn) error {
+	return func(network, _ string, c syscall.RawConn) error {
+		if ifIdx := e.bypassIfIdx.Load(); ifIdx != 0 {
+			_ = c.Control(func(fd uintptr) {
+				_ = applyUnicastIfControl(network, fd, ifIdx)
+			})
+		}
+		return nil
+	}
+}
+
+// SetBypassIfIndex sets the physical network interface index used for direct
+// sockets so TUN default routes cannot capture Engine's own outbound traffic.
+func (e *Engine) SetBypassIfIndex(idx uint32) {
+	e.bypassIfIdx.Store(idx)
+}
+
+func (e *Engine) dialerControl(guard *ssrf.Guard) func(network, address string, c syscall.RawConn) error {
+	var guardCtrl func(string, string, syscall.RawConn) error
+	if guard != nil {
+		guardCtrl = guard.DialerControl()
+	}
+	return func(network, address string, c syscall.RawConn) error {
+		if ifIdx := e.bypassIfIdx.Load(); ifIdx != 0 {
+			_ = c.Control(func(fd uintptr) {
+				_ = applyUnicastIfControl(network, fd, ifIdx)
+			})
+		}
+		if guardCtrl != nil {
+			return guardCtrl(network, address, c)
+		}
+		return nil
+	}
 }
 
 // Snapshot returns current atomic telemetry counters.
@@ -894,6 +999,7 @@ func buildRuntimeState(
 	extVCRStore vcr.Store,
 	extCA *mitm.CA,
 	onCapture func(mitm.Exchange),
+	controlFor func(*ssrf.Guard) func(string, string, syscall.RawConn) error,
 ) (*runtimeState, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -906,6 +1012,10 @@ func buildRuntimeState(
 	})
 	if err != nil {
 		return nil, err
+	}
+	var dialControl func(string, string, syscall.RawConn) error
+	if controlFor != nil {
+		dialControl = controlFor(guard)
 	}
 
 	resolver, err := buildDNSResolver(cfg.DNS)
@@ -942,6 +1052,7 @@ func buildRuntimeState(
 			InsecureSkipVerify: ob.InsecureSkipVerify,
 			Timeout:            cfg.DialTimeout,
 			Guard:              guard,
+			Control:            dialControl,
 			Resolver:           resolver,
 		})
 		if err != nil {
@@ -1037,11 +1148,14 @@ func buildRuntimeState(
 			Type:     "direct",
 			Timeout:  cfg.DialTimeout,
 			Guard:    guard,
+			Control:  dialControl,
 			Resolver: resolver,
 		})
 		if err != nil {
 			return nil, err
 		}
+		rawOutbounds["direct"] = d
+		outboundCfgByName["direct"] = OutboundConfig{Name: "direct", Type: "direct"}
 		outbounds["direct"] = chaosMW.WrapDialer(d)
 		validOutbounds["direct"] = struct{}{}
 	}

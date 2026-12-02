@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"sync"
 
 	"github.com/baibeicha/trectacore/dns"
@@ -22,7 +23,7 @@ const (
 	defaultTUNName = "trecta0"
 	defaultTUNMTU  = 1500
 	defaultTUNAddr = "198.18.0.1/15"
-	channelQueue   = 512
+	channelQueue   = 256
 	tunReadOffset  = 16
 )
 
@@ -150,6 +151,7 @@ func (r *Runner) Start(ctx context.Context) error {
 		FakeIP:       fakeIP,
 		DNSFallback:  cfgCopy.DNSFallback,
 		Subject:      cfgCopy.Subject,
+		SelfPID:      uint32(os.Getpid()),
 	})
 	if err != nil {
 		cleanupDevice(ifname, cfgCopy)
@@ -289,6 +291,7 @@ func (r *Runner) writeLoop(ctx context.Context) {
 	defer r.wg.Done()
 
 	buf := make([][]byte, 1)
+	var pktBuf []byte
 	for {
 		pb := r.linkEP.ReadContext(ctx)
 		if pb == nil {
@@ -298,11 +301,16 @@ func (r *Runner) writeLoop(ctx context.Context) {
 		pb.DecRef()
 
 		raw := view.AsSlice()
-		pkt := make([]byte, tunReadOffset+len(raw))
-		copy(pkt[tunReadOffset:], raw)
+		need := tunReadOffset + len(raw)
+		if cap(pktBuf) < need {
+			pktBuf = make([]byte, need)
+		} else {
+			pktBuf = pktBuf[:need]
+		}
+		copy(pktBuf[tunReadOffset:], raw)
 		view.Release()
 
-		buf[0] = pkt
+		buf[0] = pktBuf
 		if _, err := r.dev.Write(buf, tunReadOffset); err != nil {
 			return
 		}

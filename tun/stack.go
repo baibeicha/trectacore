@@ -10,10 +10,12 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/baibeicha/trectacore/dns"
 	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/process"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -27,11 +29,29 @@ import (
 
 const (
 	defaultNICID           tcpip.NICID = 1
-	defaultTCPMaxInFlight              = 1024
+	defaultTCPMaxInFlight              = 512
 	defaultDialTimeout                 = 15 * time.Second
 	defaultDNSQueryTimeout             = 5 * time.Second
-	defaultUDPIdleTimeout              = 60 * time.Second
-	maxUDPPacketSize                   = 65535
+	dnsFollowupTimeout                 = 200 * time.Millisecond
+	defaultUDPIdleTimeout              = 30 * time.Second
+	maxUDPRelays                       = 128
+	dnsBufSize                         = 4096
+	udpRelayBufSize                    = 16384
+)
+
+var (
+	dnsBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, dnsBufSize)
+			return &b
+		},
+	}
+	udpBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, udpRelayBufSize)
+			return &b
+		},
+	}
 )
 
 // Backend is the outbound dialer interface used by Stack to forward intercepted
@@ -39,6 +59,12 @@ const (
 type Backend interface {
 	DialTarget(ctx context.Context, subj pipeline.Subject, network, addr string) (net.Conn, error)
 	DialPacket(ctx context.Context, subj pipeline.Subject) (net.PacketConn, error)
+}
+
+// TargetPacketBackend is an optional Backend extension that accepts target
+// host:port metadata so outbound routing and UDP policies apply per flow.
+type TargetPacketBackend interface {
+	DialTargetPacket(ctx context.Context, subj pipeline.Subject, addr string) (net.PacketConn, error)
 }
 
 // StackConfig configures a gVisor-backed TUN network stack.
@@ -50,6 +76,7 @@ type StackConfig struct {
 	Subject      pipeline.Subject
 	DialTimeout  time.Duration
 	UDPTimeout   time.Duration
+	SelfPID      uint32
 }
 
 // Stack wraps a gVisor netstack attached to a stack.LinkEndpoint, intercepting
@@ -63,7 +90,9 @@ type Stack struct {
 	subject     pipeline.Subject
 	dialTimeout time.Duration
 	udpTimeout  time.Duration
+	selfPID     uint32
 
+	udpActive atomic.Int32
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -127,6 +156,7 @@ func NewStack(cfg StackConfig) (*Stack, error) {
 		subject:     cfg.Subject,
 		dialTimeout: dialTimeout,
 		udpTimeout:  udpTimeout,
+		selfPID:     cfg.SelfPID,
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -158,6 +188,11 @@ func (s *Stack) Shutdown() error {
 
 func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 	id := req.ID()
+	dstIP := tcpipAddrToNetip(id.LocalAddress)
+	if isNonRoutableDst(dstIP) || s.isSelfPacket(id, "tcp") {
+		req.Complete(true)
+		return
+	}
 	if id.LocalPort == 53 && s.fakeIP != nil {
 		var wq waiter.Queue
 		ep, tcpipErr := req.CreateEndpoint(&wq)
@@ -207,6 +242,15 @@ func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 
 func (s *Stack) handleUDP(req *udp.ForwarderRequest) bool {
 	id := req.ID()
+	rawDst := tcpipAddrToNetip(id.LocalAddress)
+	if isNonRoutableDst(rawDst) || s.isSelfPacket(id, "udp") {
+		return false
+	}
+
+	if id.LocalPort != 53 && s.udpActive.Load() >= maxUDPRelays {
+		return false
+	}
+
 	var wq waiter.Queue
 	ep, tcpipErr := req.CreateEndpoint(&wq)
 	if tcpipErr != nil {
@@ -226,29 +270,36 @@ func (s *Stack) handleUDP(req *udp.ForwarderRequest) bool {
 
 	host, dstIP := s.resolveHost(id.LocalAddress)
 	port := int(id.LocalPort)
+	dstStr := net.JoinHostPort(host, strconv.Itoa(port))
 	var targetAddr net.Addr
 	if host != "" && host != dstIP.String() {
-		targetAddr = udpDomainAddr(net.JoinHostPort(host, strconv.Itoa(port)))
+		targetAddr = udpDomainAddr(dstStr)
 	} else {
 		targetAddr = &net.UDPAddr{IP: dstIP.AsSlice(), Port: port}
 	}
 
+	s.udpActive.Add(1)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer s.udpActive.Add(-1)
 		defer localConn.Close()
-		s.relayUDP(localConn, targetAddr)
+		s.relayUDP(localConn, targetAddr, dstStr)
 	}()
 	return true
 }
 
 func (s *Stack) handleDNSUDP(conn *gonet.UDPConn) {
-	buf := make([]byte, maxUDPPacketSize)
+	bufPtr := dnsBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer dnsBufPool.Put(bufPtr)
+
+	deadline := defaultDNSQueryTimeout
 	for {
 		if s.ctx.Err() != nil {
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(defaultDNSQueryTimeout))
+		_ = conn.SetReadDeadline(time.Now().Add(deadline))
 		n, err := conn.Read(buf)
 		if err != nil {
 			return
@@ -257,14 +308,19 @@ func (s *Stack) handleDNSUDP(conn *gonet.UDPConn) {
 		resp, err := s.fakeIP.HandleDNSQuery(qCtx, buf[:n], s.dnsFallback)
 		cancel()
 		if err != nil || len(resp) == 0 {
-			continue
+			return
 		}
 		_, _ = conn.Write(resp)
+		// Exit promptly after answering unless the same 4-tuple retries right away.
+		deadline = dnsFollowupTimeout
 	}
 }
 
 func (s *Stack) handleDNSTCP(conn *gonet.TCPConn) {
 	lenBuf := make([]byte, 2)
+	bufPtr := dnsBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer dnsBufPool.Put(bufPtr)
 	for {
 		if s.ctx.Err() != nil {
 			return
@@ -274,10 +330,10 @@ func (s *Stack) handleDNSTCP(conn *gonet.TCPConn) {
 			return
 		}
 		msgLen := int(binary.BigEndian.Uint16(lenBuf))
-		if msgLen == 0 || msgLen > maxUDPPacketSize {
+		if msgLen == 0 || msgLen > len(buf) {
 			return
 		}
-		query := make([]byte, msgLen)
+		query := buf[:msgLen]
 		if _, err := io.ReadFull(conn, query); err != nil {
 			return
 		}
@@ -294,9 +350,15 @@ func (s *Stack) handleDNSTCP(conn *gonet.TCPConn) {
 	}
 }
 
-func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr) {
+func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr, dialTarget string) {
 	dialCtx, cancel := context.WithTimeout(s.ctx, s.dialTimeout)
-	remoteConn, err := s.backend.DialPacket(dialCtx, s.subject)
+	var remoteConn net.PacketConn
+	var err error
+	if tb, ok := s.backend.(TargetPacketBackend); ok {
+		remoteConn, err = tb.DialTargetPacket(dialCtx, s.subject, dialTarget)
+	} else {
+		remoteConn, err = s.backend.DialPacket(dialCtx, s.subject)
+	}
 	cancel()
 	if err != nil {
 		return
@@ -306,13 +368,19 @@ func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr) {
 	done := make(chan struct{})
 	var closeDone sync.Once
 	stop := func() {
-		closeDone.Do(func() { close(done) })
+		closeDone.Do(func() {
+			close(done)
+			_ = localConn.Close()
+			_ = remoteConn.Close()
+		})
 	}
 
 	// Local -> Remote
 	go func() {
 		defer stop()
-		buf := make([]byte, maxUDPPacketSize)
+		bufPtr := udpBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		defer udpBufPool.Put(bufPtr)
 		for {
 			select {
 			case <-s.ctx.Done():
@@ -333,7 +401,9 @@ func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr) {
 	}()
 
 	// Remote -> Local
-	buf := make([]byte, maxUDPPacketSize)
+	bufPtr := udpBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer udpBufPool.Put(bufPtr)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -354,6 +424,41 @@ func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr) {
 			return
 		}
 	}
+}
+
+func isNonRoutableDst(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Stack) isSelfPacket(id stack.TransportEndpointID, network string) bool {
+	if s.selfPID == 0 {
+		return false
+	}
+	srcIP := tcpipAddrToNetip(id.RemoteAddress)
+	dstIP := tcpipAddrToNetip(id.LocalAddress)
+	if !srcIP.IsValid() || id.RemotePort == 0 {
+		return false
+	}
+	srcAP := netip.AddrPortFrom(srcIP, id.RemotePort)
+	var dstAP netip.AddrPort
+	if dstIP.IsValid() && id.LocalPort != 0 {
+		dstAP = netip.AddrPortFrom(dstIP, id.LocalPort)
+	}
+	info, ok := process.LookupByConn(srcAP, dstAP, network)
+	return ok && info.PID == s.selfPID
 }
 
 func (s *Stack) resolveHost(addr tcpip.Address) (string, netip.Addr) {
@@ -382,33 +487,29 @@ func relayBidirectional(ctx context.Context, a, b net.Conn) {
 	defer b.Close()
 
 	done := make(chan struct{})
+	stopWatcher := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = a.Close()
 			_ = b.Close()
-		case <-done:
+		case <-stopWatcher:
 		}
 	}()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
 	go func() {
-		defer wg.Done()
 		_, _ = io.Copy(b, a)
 		if tc, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
+		close(done)
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(a, b)
-		if tc, ok := a.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	wg.Wait()
-	close(done)
+	_, _ = io.Copy(a, b)
+	if tc, ok := a.(interface{ CloseWrite() error }); ok {
+		_ = tc.CloseWrite()
+	}
+	<-done
+	close(stopWatcher)
 }
 
 type udpDomainAddr string
