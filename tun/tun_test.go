@@ -403,3 +403,31 @@ func TestStackDNSAndTCPFakeIPRelay(t *testing.T) {
 		t.Fatalf("Backend.DialTarget got %v, want [hello.trecta.test:8080]", dialed)
 	}
 }
+
+func TestFakeIPReservedAndResolveTUNAddresses(t *testing.T) {
+	prefix, dnsIP, err := resolveTUNAddresses(Config{}.withDefaults())
+	if err != nil {
+		t.Fatalf("resolveTUNAddresses: %v", err)
+	}
+	if prefix.Addr() != netip.MustParseAddr("198.18.0.1") {
+		t.Fatalf("iface addr = %v, want 198.18.0.1", prefix.Addr())
+	}
+	if dnsIP != netip.MustParseAddr("198.18.0.2") {
+		t.Fatalf("dnsIP = %v, want 198.18.0.2 (distinct from adapter IP)", dnsIP)
+	}
+
+	pool, err := NewFakeIPPool(FakeIPConfig{
+		Prefix:   prefix,
+		Reserved: []netip.Addr{dnsIP},
+	})
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+	allocated, err := pool.Allocate("example.org")
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	if allocated == dnsIP || allocated == prefix.Addr() {
+		t.Fatalf("allocated IP %v must not collide with adapter (%v) or DNS (%v)", allocated, prefix.Addr(), dnsIP)
+	}
+}

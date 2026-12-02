@@ -119,6 +119,7 @@ type StatsSnapshot struct {
 type runtimeState struct {
 	cfg            *Config
 	guard          *ssrf.Guard
+	resolver       dns.Resolver
 	router         *router.Router
 	outbounds      map[string]transport.Dialer
 	rawOutbounds   map[string]transport.Dialer
@@ -448,6 +449,15 @@ func (e *Engine) Snapshot() StatsSnapshot {
 // RecentEvents returns up to limit recent TrafficEvents in chronological order.
 func (e *Engine) RecentEvents(limit int) []pipeline.TrafficEvent {
 	return e.ring.List(limit)
+}
+
+// DNSResolver returns the active split-DNS resolver configured on Engine.
+func (e *Engine) DNSResolver() dns.Resolver {
+	st := e.state.Load()
+	if st == nil {
+		return nil
+	}
+	return st.resolver
 }
 
 // CapturedExchanges returns up to limit recent MITM-decrypted HTTP exchanges.
@@ -1125,6 +1135,7 @@ func buildRuntimeState(
 	return &runtimeState{
 		cfg:            cfg,
 		guard:          guard,
+		resolver:       resolver,
 		router:         router.New(subjPolicies, rules, cfg.DefaultOutbound),
 		outbounds:      outbounds,
 		rawOutbounds:   rawOutbounds,

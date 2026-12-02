@@ -248,6 +248,17 @@ func TestInterceptorFullHTTPSMITM(t *testing.T) {
 		t.Fatalf("expected full un-truncated client response, got %q", string(respBody))
 	}
 
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(captured)
+		mu.Unlock()
+		if n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if len(captured) != 1 {

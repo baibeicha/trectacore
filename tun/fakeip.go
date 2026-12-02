@@ -49,6 +49,9 @@ type FakeIPConfig struct {
 	// BypassDomains lists domains or domain suffixes that bypass Fake-IP synthesis
 	// and are forwarded to the fallback dns.Resolver.
 	BypassDomains []string
+	// Reserved lists IPv4 addresses (such as the TUN DNS server address) that
+	// must never be allocated to domains.
+	Reserved []netip.Addr
 }
 
 type fakeIPEntry struct {
@@ -66,6 +69,7 @@ type FakeIPPool struct {
 	capacity      int
 	ttl           uint32
 	bypassDomains []string
+	reserved      map[netip.Addr]struct{}
 
 	mu         sync.Mutex
 	lru        *list.List
@@ -123,6 +127,17 @@ func NewFakeIPPool(cfg FakeIPConfig) (*FakeIPPool, error) {
 	b4 := prefix.Addr().As4()
 	baseAddr := binary.BigEndian.Uint32(b4[:])
 
+	var reserved map[netip.Addr]struct{}
+	if len(cfg.Reserved) > 0 {
+		reserved = make(map[netip.Addr]struct{}, len(cfg.Reserved))
+		for _, r := range cfg.Reserved {
+			r = r.Unmap()
+			if r.IsValid() {
+				reserved[r] = struct{}{}
+			}
+		}
+	}
+
 	return &FakeIPPool{
 		prefix:        prefix,
 		baseAddr:      baseAddr,
@@ -131,6 +146,7 @@ func NewFakeIPPool(cfg FakeIPConfig) (*FakeIPPool, error) {
 		capacity:      capacity,
 		ttl:           ttl,
 		bypassDomains: bypass,
+		reserved:      reserved,
 		lru:           list.New(),
 		byDomain:      make(map[string]*list.Element, capacity),
 		byIP:          make(map[netip.Addr]*list.Element, capacity),
@@ -216,6 +232,9 @@ func (p *FakeIPPool) findFreeIP() (netip.Addr, bool) {
 			p.nextOffset = p.minOffset
 		}
 		ip := uint32ToAddr(p.baseAddr + off)
+		if _, skip := p.reserved[ip]; skip {
+			continue
+		}
 		if _, used := p.byIP[ip]; !used {
 			return ip, true
 		}

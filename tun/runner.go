@@ -95,17 +95,30 @@ func (r *Runner) Start(ctx context.Context) error {
 		return errors.New("tun: runner already started")
 	}
 
+	ifacePrefix, dnsIP, err := resolveTUNAddresses(r.cfg)
+	if err != nil {
+		return err
+	}
+	cfgCopy := r.cfg
+	cfgCopy.Addr = ifacePrefix.String()
+	cfgCopy.DNS = dnsIP.String()
+
 	var fakePrefix netip.Prefix
-	if r.cfg.FakeIPPrefix != "" {
-		p, err := netip.ParsePrefix(r.cfg.FakeIPPrefix)
+	if cfgCopy.FakeIPPrefix != "" {
+		p, err := netip.ParsePrefix(cfgCopy.FakeIPPrefix)
 		if err != nil {
 			return fmt.Errorf("tun: parse FakeIPPrefix: %w", err)
 		}
 		fakePrefix = p
 	}
+	var reserved []netip.Addr
+	if dnsIP.IsValid() {
+		reserved = append(reserved, dnsIP)
+	}
 	fakeIP, err := NewFakeIPPool(FakeIPConfig{
 		Prefix:        fakePrefix,
-		BypassDomains: r.cfg.BypassDomains,
+		BypassDomains: cfgCopy.BypassDomains,
+		Reserved:      reserved,
 	})
 	if err != nil {
 		return err
@@ -115,37 +128,38 @@ func (r *Runner) Start(ctx context.Context) error {
 		return err
 	}
 
-	dev, err := wgtun.CreateTUN(r.cfg.Name, r.cfg.MTU)
+	dev, err := wgtun.CreateTUN(cfgCopy.Name, cfgCopy.MTU)
 	if err != nil {
-		return fmt.Errorf("tun: create TUN %q: %w", r.cfg.Name, err)
+		return fmt.Errorf("tun: create TUN %q: %w", cfgCopy.Name, err)
 	}
 
 	ifname, err := dev.Name()
 	if err != nil {
-		ifname = r.cfg.Name
+		ifname = cfgCopy.Name
 	}
 
-	if err := configureDevice(ifname, r.cfg); err != nil {
+	if err := configureDevice(ifname, cfgCopy); err != nil {
 		_ = dev.Close()
 		return err
 	}
 
-	linkEP := channel.New(channelQueue, uint32(r.cfg.MTU), "")
+	linkEP := channel.New(channelQueue, uint32(cfgCopy.MTU), "")
 	st, err := NewStack(StackConfig{
 		LinkEndpoint: linkEP,
 		Backend:      r.backend,
 		FakeIP:       fakeIP,
-		DNSFallback:  r.cfg.DNSFallback,
-		Subject:      r.cfg.Subject,
+		DNSFallback:  cfgCopy.DNSFallback,
+		Subject:      cfgCopy.Subject,
 	})
 	if err != nil {
-		cleanupDevice(ifname, r.cfg)
+		cleanupDevice(ifname, cfgCopy)
 		linkEP.Close()
 		_ = dev.Close()
 		return err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
+	r.cfg = cfgCopy
 	r.dev = dev
 	r.ifname = ifname
 	r.linkEP = linkEP
@@ -159,6 +173,31 @@ func (r *Runner) Start(ctx context.Context) error {
 	go r.writeLoop(runCtx)
 
 	return nil
+}
+
+func resolveTUNAddresses(cfg Config) (netip.Prefix, netip.Addr, error) {
+	prefix, err := netip.ParsePrefix(cfg.Addr)
+	if err != nil {
+		return netip.Prefix{}, netip.Addr{}, fmt.Errorf("tun: parse Addr %q: %w", cfg.Addr, err)
+	}
+	if cfg.DNS != "" {
+		dnsIP, err := netip.ParseAddr(cfg.DNS)
+		if err != nil {
+			return netip.Prefix{}, netip.Addr{}, fmt.Errorf("tun: parse DNS %q: %w", cfg.DNS, err)
+		}
+		return prefix, dnsIP.Unmap(), nil
+	}
+	// Choose a virtual DNS IP inside the TUN subnet that is distinct from the
+	// local adapter IP so Windows forwards DNS UDP/53 packets into Wintun
+	// instead of terminating them on local loopback.
+	dnsIP := prefix.Addr().Next()
+	if !prefix.Contains(dnsIP) {
+		dnsIP = prefix.Addr().Prev()
+	}
+	if !prefix.Contains(dnsIP) || dnsIP == prefix.Addr() {
+		dnsIP = prefix.Addr()
+	}
+	return prefix, dnsIP.Unmap(), nil
 }
 
 // Close shuts down the TUN device, gVisor stack, and cleans up OS routes.
