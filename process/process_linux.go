@@ -10,6 +10,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+)
+
+const linuxInodeCacheTTL = 2 * time.Second
+
+type cachedInodeEntry struct {
+	pid       uint32
+	expiresAt time.Time
+}
+
+var (
+	inodeCacheMu sync.RWMutex
+	inodeCache   = make(map[string]cachedInodeEntry)
 )
 
 func lookupPIDByConn(localAddr, remoteAddr netip.AddrPort, network string) (uint32, bool) {
@@ -99,8 +113,40 @@ func parseProcAddrPort(s string, isV6 bool) (netip.AddrPort, bool) {
 	return netip.AddrPort{}, false
 }
 
+func procPIDHasInode(pidName, target string) bool {
+	fdDir := filepath.Join("/proc", pidName, "fd")
+	fds, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false
+	}
+	for _, fd := range fds {
+		link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		if err == nil && link == target {
+			return true
+		}
+	}
+	return false
+}
+
 func findPIDByInode(inode string) (uint32, bool) {
+	now := time.Now()
+	inodeCacheMu.RLock()
+	if entry, hit := inodeCache[inode]; hit && now.Before(entry.expiresAt) {
+		inodeCacheMu.RUnlock()
+		return entry.pid, true
+	}
+	inodeCacheMu.RUnlock()
+
 	target := "socket:[" + inode + "]"
+
+	// Fast-path: check our own process first so TUN self-PID drops never walk all of /proc.
+	if selfPID := os.Getpid(); selfPID > 0 {
+		selfName := strconv.Itoa(selfPID)
+		if procPIDHasInode(selfName, target) {
+			return uint32(selfPID), true
+		}
+	}
+
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0, false
@@ -113,16 +159,22 @@ func findPIDByInode(inode string) (uint32, bool) {
 		if err != nil {
 			continue
 		}
-		fdDir := filepath.Join("/proc", entry.Name(), "fd")
-		fds, err := os.ReadDir(fdDir)
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
-			if err == nil && link == target {
-				return uint32(pid64), true
+		if procPIDHasInode(entry.Name(), target) {
+			pid := uint32(pid64)
+			inodeCacheMu.Lock()
+			if len(inodeCache) > 2048 {
+				for k, v := range inodeCache {
+					if !now.Before(v.expiresAt) {
+						delete(inodeCache, k)
+					}
+				}
 			}
+			inodeCache[inode] = cachedInodeEntry{
+				pid:       pid,
+				expiresAt: now.Add(linuxInodeCacheTTL),
+			}
+			inodeCacheMu.Unlock()
+			return pid, true
 		}
 	}
 	return 0, false

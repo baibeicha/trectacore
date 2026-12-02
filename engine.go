@@ -525,7 +525,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	return nil, fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
 }
 
-func (e *Engine) packetListenControl() func(network, address string, c syscall.RawConn) error {
+func (e *Engine) bypassSocketControl() func(network, address string, c syscall.RawConn) error {
 	return func(network, _ string, c syscall.RawConn) error {
 		if ifIdx := e.bypassIfIdx.Load(); ifIdx != 0 {
 			_ = c.Control(func(fd uintptr) {
@@ -534,6 +534,10 @@ func (e *Engine) packetListenControl() func(network, address string, c syscall.R
 		}
 		return nil
 	}
+}
+
+func (e *Engine) packetListenControl() func(network, address string, c syscall.RawConn) error {
+	return e.bypassSocketControl()
 }
 
 // SetBypassIfIndex sets the physical network interface index used for direct
@@ -547,12 +551,9 @@ func (e *Engine) dialerControl(guard *ssrf.Guard) func(network, address string, 
 	if guard != nil {
 		guardCtrl = guard.DialerControl()
 	}
+	bypassCtrl := e.bypassSocketControl()
 	return func(network, address string, c syscall.RawConn) error {
-		if ifIdx := e.bypassIfIdx.Load(); ifIdx != 0 {
-			_ = c.Control(func(fd uintptr) {
-				_ = applyUnicastIfControl(network, fd, ifIdx)
-			})
-		}
+		_ = bypassCtrl(network, address, c)
 		if guardCtrl != nil {
 			return guardCtrl(network, address, c)
 		}
@@ -1034,11 +1035,13 @@ func buildRuntimeState(
 		return nil, err
 	}
 	var dialControl func(string, string, syscall.RawConn) error
+	var dnsBypassControl func(string, string, syscall.RawConn) error
 	if controlFor != nil {
 		dialControl = controlFor(guard)
+		dnsBypassControl = controlFor(nil)
 	}
 
-	resolver, err := buildDNSResolver(cfg.DNS)
+	resolver, err := buildDNSResolver(cfg.DNS, dnsBypassControl)
 	if err != nil {
 		return nil, err
 	}
@@ -1401,7 +1404,7 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
-func buildDNSResolver(cfg DNSConfig) (dns.Resolver, error) {
+func buildDNSResolver(cfg DNSConfig, dialControl func(string, string, syscall.RawConn) error) (dns.Resolver, error) {
 	if len(cfg.DefaultUpstreams) == 0 && len(cfg.Rules) == 0 &&
 		cfg.MinTTL == 0 && cfg.MaxTTL == 0 && cfg.QueryTimeout == 0 && !cfg.DoHUseGET {
 		return nil, nil
@@ -1413,6 +1416,18 @@ func buildDNSResolver(cfg DNSConfig) (dns.Resolver, error) {
 			Upstreams:    r.Upstreams,
 		}
 	}
+	var dialerFn func(ctx context.Context, network, addr string) (net.Conn, error)
+	if dialControl != nil {
+		timeout := cfg.QueryTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		nd := &net.Dialer{
+			Timeout: timeout,
+			Control: dialControl,
+		}
+		dialerFn = nd.DialContext
+	}
 	return dns.NewSplitResolver(dns.Config{
 		DefaultUpstreams: cfg.DefaultUpstreams,
 		Rules:            rules,
@@ -1420,6 +1435,7 @@ func buildDNSResolver(cfg DNSConfig) (dns.Resolver, error) {
 		MaxTTL:           cfg.MaxTTL,
 		QueryTimeout:     cfg.QueryTimeout,
 		DoHUseGET:        cfg.DoHUseGET,
+		Dialer:           dialerFn,
 	})
 }
 
