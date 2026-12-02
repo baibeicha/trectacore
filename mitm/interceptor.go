@@ -20,18 +20,18 @@ const defaultMaxCaptureBytes = 64 * 1024
 // Exchange represents a single decrypted HTTP request/response pair observed
 // by the MITM interceptor.
 type Exchange struct {
-	ID          string
-	Method      string
-	URL         string
-	Host        string
-	ReqHeaders  http.Header
-	ReqBody     []byte
-	StatusCode  int
-	RespHeaders http.Header
-	RespBody    []byte
-	Duration    time.Duration
-	Subject     string
-	Timestamp   time.Time
+	ID          string        `json:"id"`
+	Method      string        `json:"method"`
+	URL         string        `json:"url"`
+	Host        string        `json:"host"`
+	ReqHeaders  http.Header   `json:"req_headers,omitempty"`
+	ReqBody     []byte        `json:"req_body,omitempty"`
+	StatusCode  int           `json:"status_code"`
+	RespHeaders http.Header   `json:"resp_headers,omitempty"`
+	RespBody    []byte        `json:"resp_body,omitempty"`
+	Duration    time.Duration `json:"duration"`
+	Subject     string        `json:"subject,omitempty"`
+	Timestamp   time.Time     `json:"timestamp"`
 }
 
 // Config configures an Interceptor.
