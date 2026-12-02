@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-const defaultMaxCaptureBytes = 64 * 1024
+const (
+	defaultMaxCaptureBytes = 64 * 1024
+	defaultIdleTimeout     = 90 * time.Second
+)
 
 // Exchange represents a single decrypted HTTP request/response pair observed
 // by the MITM interceptor.
@@ -40,6 +43,8 @@ type Config struct {
 	BypassDomains   []string
 	BypassSuffixes  []string
 	MaxCaptureBytes int
+	IdleTimeout     time.Duration
+	EnableHTTP2     bool
 	OnExchange      func(Exchange)
 }
 
@@ -50,6 +55,8 @@ type Interceptor struct {
 	bypassDomains   map[string]struct{}
 	bypassSuffixes  []string
 	maxCaptureBytes int
+	idleTimeout     time.Duration
+	enableHTTP2     bool
 	onExchange      func(Exchange)
 	seq             atomic.Uint64
 }
@@ -77,12 +84,18 @@ func NewInterceptor(cfg Config) *Interceptor {
 	if maxCap <= 0 {
 		maxCap = defaultMaxCaptureBytes
 	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
 
 	return &Interceptor{
 		ca:              cfg.CA,
 		bypassDomains:   domains,
 		bypassSuffixes:  suffixes,
 		maxCaptureBytes: maxCap,
+		idleTimeout:     idleTimeout,
+		enableHTTP2:     cfg.EnableHTTP2,
 		onExchange:      cfg.OnExchange,
 	}
 }
@@ -168,8 +181,12 @@ func (i *Interceptor) ServeConnect(
 		return
 	}
 
+	nextProtos := []string{"http/1.1"}
+	if i.enableHTTP2 {
+		nextProtos = []string{"h2", "http/1.1"}
+	}
 	tlsCfg := &tls.Config{
-		NextProtos: []string{"http/1.1"},
+		NextProtos: nextProtos,
 		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			sni := host
 			if chi != nil && chi.ServerName != "" {
@@ -185,7 +202,12 @@ func (i *Interceptor) ServeConnect(
 	}
 	defer tlsConn.Close()
 
-	i.serveHTTPSStream(r.Context(), tlsConn, targetAddr, host, r.Header.Get("X-Trecta-Subject"), rt)
+	subject := r.Header.Get("X-Trecta-Subject")
+	if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+		i.serveHTTP2Stream(r.Context(), tlsConn, targetAddr, host, subject, rt)
+		return
+	}
+	i.serveHTTPSStream(r.Context(), tlsConn, targetAddr, host, subject, rt)
 }
 
 var (
@@ -258,9 +280,15 @@ func (i *Interceptor) serveHTTPSStream(
 		mitmReaderPool.Put(br)
 	}()
 	for {
+		if i.idleTimeout > 0 {
+			_ = tlsConn.SetReadDeadline(time.Now().Add(i.idleTimeout))
+		}
 		req, err := http.ReadRequest(br)
 		if err != nil {
 			return
+		}
+		if i.idleTimeout > 0 {
+			_ = tlsConn.SetReadDeadline(time.Time{})
 		}
 
 		start := time.Now()
@@ -337,6 +365,149 @@ func (i *Interceptor) serveHTTPSStream(
 			return
 		}
 	}
+}
+
+type singleConnListener struct {
+	conn net.Conn
+	addr net.Addr
+	once sync.Once
+	done chan struct{}
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{
+		conn: conn,
+		addr: conn.LocalAddr(),
+		done: make(chan struct{}),
+	}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() {
+		c = l.conn
+	})
+	if c != nil {
+		return c, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	select {
+	case <-l.done:
+	default:
+		close(l.done)
+	}
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	return l.addr
+}
+
+func (i *Interceptor) serveHTTP2Stream(
+	ctx context.Context,
+	tlsConn *tls.Conn,
+	targetAddr string,
+	host string,
+	subject string,
+	rt http.RoundTripper,
+) {
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	ln := newSingleConnListener(tlsConn)
+	defer ln.Close()
+
+	srv := &http.Server{
+		IdleTimeout:       i.idleTimeout,
+		ReadHeaderTimeout: 30 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				_ = ln.Close()
+			}
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			start := time.Now()
+			reqHost := req.Host
+			if reqHost == "" {
+				reqHost = targetAddr
+			}
+
+			outReq := req.Clone(req.Context())
+			outReq.RequestURI = ""
+			outReq.URL.Scheme = "https"
+			outReq.URL.Host = reqHost
+
+			var reqCap *captureReadCloser
+			if req.Body != nil {
+				reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
+				outReq.Body = reqCap
+			}
+
+			resp, err := rt.RoundTrip(outReq)
+			if reqCap != nil {
+				_ = reqCap.Close()
+			}
+			if err != nil {
+				http.Error(w, "mitm upstream error: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+
+			var respCap *captureReadCloser
+			var bodyReader io.Reader = resp.Body
+			if resp.Body != nil {
+				respCap = newCaptureReadCloser(resp.Body, i.maxCaptureBytes)
+				bodyReader = respCap
+			}
+
+			for k, vals := range resp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, bodyReader)
+			if respCap != nil {
+				_ = respCap.Close()
+			}
+
+			if i.onExchange != nil {
+				var reqBody, respBody []byte
+				if reqCap != nil {
+					reqBody = reqCap.Captured()
+				}
+				if respCap != nil {
+					respBody = respCap.Captured()
+				}
+				i.onExchange(Exchange{
+					ID:          fmt.Sprintf("ex-%d-%d", start.UnixNano(), i.seq.Add(1)),
+					Method:      req.Method,
+					URL:         outReq.URL.String(),
+					Host:        host,
+					ReqHeaders:  req.Header.Clone(),
+					ReqBody:     reqBody,
+					StatusCode:  resp.StatusCode,
+					RespHeaders: resp.Header.Clone(),
+					RespBody:    respBody,
+					Duration:    time.Since(start),
+					Subject:     subject,
+					Timestamp:   start,
+				})
+			}
+		}),
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	_ = srv.Serve(ln)
 }
 
 type bufferedConn struct {

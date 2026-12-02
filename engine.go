@@ -29,7 +29,11 @@ import (
 	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/transport/chain"
 	"github.com/baibeicha/trectacore/transport/httpproxy"
+	"github.com/baibeicha/trectacore/transport/shadowsocks"
 	"github.com/baibeicha/trectacore/transport/socks5"
+	"github.com/baibeicha/trectacore/transport/ssh"
+	"github.com/baibeicha/trectacore/transport/trojan"
+	"github.com/baibeicha/trectacore/transport/vless"
 	"github.com/baibeicha/trectacore/vcr"
 )
 
@@ -119,28 +123,73 @@ type StatsSnapshot struct {
 	RecentEvents    int   `json:"recent_events"`
 }
 
+const maxDynamicHTTPClients = 256
+
 type runtimeState struct {
-	cfg            *Config
-	guard          *ssrf.Guard
-	resolver       dns.Resolver
-	router         *router.Router
-	outbounds      map[string]transport.Dialer
-	rawOutbounds   map[string]transport.Dialer
-	outboundCfgs   map[string]OutboundConfig
-	graphs         map[string]*router.Graph
-	validOutbounds map[string]struct{}
-	httpClients    map[string]*http.Transport
-	chaos          *chaos.Middleware
-	vcrMode        vcr.Mode
-	vcrStore       vcr.Store
-	ownsVCRStore   bool
-	mitm           *mitm.Interceptor
+	cfg             *Config
+	guard           *ssrf.Guard
+	resolver        dns.Resolver
+	router          *router.Router
+	outbounds       map[string]transport.Dialer
+	rawOutbounds    map[string]transport.Dialer
+	outboundCfgs    map[string]OutboundConfig
+	graphs          map[string]*router.Graph
+	validOutbounds  map[string]struct{}
+	httpClientsMu   sync.RWMutex
+	httpClients     map[string]*http.Transport
+	dynamicHTTPKeys []string
+	closers         []io.Closer
+	closeOnce       sync.Once
+	chaos           *chaos.Middleware
+	vcrMode         vcr.Mode
+	vcrStore        vcr.Store
+	ownsVCRStore    bool
+	mitm            *mitm.Interceptor
 }
 
 func (s *runtimeState) closeIdleTransports() {
+	s.httpClientsMu.RLock()
 	for _, tr := range s.httpClients {
 		tr.CloseIdleConnections()
 	}
+	s.httpClientsMu.RUnlock()
+}
+
+func (s *runtimeState) closeOutbounds() {
+	s.closeOnce.Do(func() {
+		for _, c := range s.closers {
+			_ = c.Close()
+		}
+	})
+}
+
+func (s *runtimeState) getOrCreateTransport(key string, dialer transport.Dialer) *http.Transport {
+	s.httpClientsMu.RLock()
+	tr, ok := s.httpClients[key]
+	s.httpClientsMu.RUnlock()
+	if ok {
+		return tr
+	}
+
+	s.httpClientsMu.Lock()
+	defer s.httpClientsMu.Unlock()
+	if tr, ok := s.httpClients[key]; ok {
+		return tr
+	}
+
+	if len(s.dynamicHTTPKeys) >= maxDynamicHTTPClients {
+		oldest := s.dynamicHTTPKeys[0]
+		s.dynamicHTTPKeys = s.dynamicHTTPKeys[1:]
+		if oldTr, exists := s.httpClients[oldest]; exists {
+			delete(s.httpClients, oldest)
+			oldTr.CloseIdleConnections()
+		}
+	}
+
+	tr = newOutboundHTTPTransport(dialer, s.cfg.IdleTimeout)
+	s.httpClients[key] = tr
+	s.dynamicHTTPKeys = append(s.dynamicHTTPKeys, key)
+	return tr
 }
 
 type captureRing struct {
@@ -236,14 +285,20 @@ type Engine struct {
 	listeners []net.Listener
 	muxes     []*inbound.Mixed
 	wg        sync.WaitGroup
+	drainWG   sync.WaitGroup
 }
 
 // DefaultRegistry returns a transport.Registry pre-populated with built-in
-// "direct", "block", "http", "https", and "socks5" transports.
+// "direct", "block", "http", "https", "socks5", "trojan", "vless", "ssh",
+// and "shadowsocks"/"ss" transports.
 func DefaultRegistry() *transport.Registry {
 	reg := transport.NewRegistry()
 	httpproxy.Register(reg)
 	socks5.Register(reg)
+	trojan.Register(reg)
+	vless.Register(reg)
+	ssh.Register(reg)
+	shadowsocks.Register(reg)
 	return reg
 }
 
@@ -308,8 +363,37 @@ func (e *Engine) Reload(cfg *Config) error {
 		if prev.ownsVCRStore && prev.vcrStore != nil {
 			_ = prev.vcrStore.Close()
 		}
+		if len(prev.closers) > 0 {
+			if e.activeConns.Load() == 0 {
+				prev.closeOutbounds()
+			} else {
+				e.drainWG.Add(1)
+				go e.closeStateWhenDrained(prev)
+			}
+		}
 	}
 	return nil
+}
+
+func (e *Engine) closeStateWhenDrained(prev *runtimeState) {
+	defer e.drainWG.Done()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+
+	for {
+		if e.activeConns.Load() == 0 || e.closed.Load() {
+			prev.closeOutbounds()
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			prev.closeOutbounds()
+			return
+		}
+	}
 }
 
 // Shutdown closes active proxy listeners and waits for active proxy connections
@@ -341,6 +425,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		e.wg.Wait()
+		e.drainWG.Wait()
 		close(done)
 	}()
 
@@ -352,6 +437,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 
 	if st := e.state.Load(); st != nil {
 		st.closeIdleTransports()
+		st.closeOutbounds()
 		if st.ownsVCRStore && st.vcrStore != nil {
 			_ = st.vcrStore.Close()
 		}
@@ -479,7 +565,7 @@ func (e *Engine) DialPacket(ctx context.Context, subj pipeline.Subject) (net.Pac
 }
 
 // DialTargetPacket implements tun.TargetPacketBackend, routing UDP flows through
-// matching SOCKS5/direct outbounds and refusing raw UDP on HTTP-only proxies.
+// matching PacketDialer/pool/chain/graph outbounds and refusing raw UDP on HTTP-only proxies.
 func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, addr string) (net.PacketConn, error) {
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
@@ -489,40 +575,147 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 		return nil, fmt.Errorf("trectacore: invalid udp address %q: %w", addr, err)
 	}
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+	start := time.Now()
 	in := buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
 
-	st := e.state.Load()
-	if err := st.router.Authorize(in); err != nil {
+	st, outboundName, dialer, err := e.resolveOutbound(in)
+	meta := pipeline.RequestMeta{
+		ID:          e.nextID(),
+		Protocol:    "udp",
+		Host:        host,
+		Port:        uint16(portNum),
+		Subject:     subj,
+		ProcessPID:  in.Process.PID,
+		ProcessName: in.Process.Name,
+		ProcessPath: in.Process.Path,
+		StartedAt:   start,
+	}
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
 		return nil, err
 	}
-	outboundName := st.router.Match(in, st.validOutbounds)
-	if outboundName == "block" {
-		return nil, ErrOutboundBlocked
-	}
-	if obCfg, ok := st.outboundCfgs[outboundName]; ok {
-		switch strings.ToLower(obCfg.Type) {
-		case "direct":
-			if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil && st.guard != nil {
-				if err := st.guard.CheckAddr(ip); err != nil {
-					return nil, err
-				}
-			}
-			lc := net.ListenConfig{Control: e.packetListenControl()}
-			return lc.ListenPacket(ctx, "udp", ":0")
-		case "socks5":
-			if d, ok := st.rawOutbounds[outboundName].(*socks5.Dialer); ok {
-				return d.UDPAssociate(ctx)
+
+	if obCfg, ok := st.outboundCfgs[outboundName]; ok && strings.EqualFold(obCfg.Type, "direct") {
+		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil && st.guard != nil {
+			if err := st.guard.CheckAddr(ip); err != nil {
+				e.recordBlocked(meta, outboundName, err)
+				return nil, err
 			}
 		}
 	}
-	if d, ok := st.rawOutbounds[outboundName].(*socks5.Dialer); ok {
-		return d.UDPAssociate(ctx)
+
+	e.totalReqs.Add(1)
+	dialCtx := chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
+	usedName := outboundName
+
+	var pc net.PacketConn
+	if p, isPool := dialer.(*pool.Pool); isPool {
+		key := subj.StickyKey
+		if key == "" {
+			key = host
+		}
+		var member string
+		pc, member, err = p.DialPacketWithKey(dialCtx, addr, key)
+		if member != "" {
+			usedName = outboundName + "/" + member
+		}
+		if errors.Is(err, pool.ErrPacketUnsupported) {
+			err = fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
+		}
+	} else if pd, ok := dialer.(transport.PacketDialer); ok {
+		pc, err = pd.DialPacket(dialCtx, addr)
+	} else if c, ok := unwrapChainDialer(dialer); ok {
+		var conn net.Conn
+		conn, err = c.DialContext(dialCtx, "udp", addr)
+		if err == nil {
+			if pconn, ok := conn.(net.PacketConn); ok {
+				pc = pconn
+			} else {
+				_ = conn.Close()
+				err = fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
+			}
+		}
+	} else {
+		err = fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
 	}
-	if outboundName == "direct" {
-		lc := net.ListenConfig{Control: e.packetListenControl()}
-		return lc.ListenPacket(ctx, "udp", ":0")
+
+	if err != nil {
+		ev := pipeline.TrafficEvent{
+			Request:  meta,
+			Outbound: usedName,
+			Duration: time.Since(start),
+			Error:    err.Error(),
+		}
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) {
+			ev.BlockedReason = err.Error()
+			e.blockedReqs.Add(1)
+		}
+		e.emit(ev)
+		return nil, err
 	}
-	return nil, fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
+
+	e.activeConns.Add(1)
+	return &trackedPacketConn{
+		PacketConn: pc,
+		engine:     e,
+		meta:       meta,
+		outbound:   usedName,
+		start:      start,
+	}, nil
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	engine   *Engine
+	meta     pipeline.RequestMeta
+	outbound string
+	start    time.Time
+	bytesIn  atomic.Int64
+	bytesOut atomic.Int64
+	once     sync.Once
+}
+
+func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if n > 0 {
+		c.bytesIn.Add(int64(n))
+	}
+	return n, addr, err
+}
+
+func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if n > 0 {
+		c.bytesOut.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.once.Do(func() {
+		c.engine.activeConns.Add(-1)
+		c.engine.emit(pipeline.TrafficEvent{
+			Request:  c.meta,
+			Outbound: c.outbound,
+			Duration: time.Since(c.start),
+			BytesIn:  c.bytesIn.Load(),
+			BytesOut: c.bytesOut.Load(),
+		})
+	})
+	return err
+}
+
+func unwrapChainDialer(d transport.Dialer) (*chain.Chain, bool) {
+	if c, ok := d.(*chain.Chain); ok {
+		return c, true
+	}
+	if p, ok := d.(*packetChaosDialer); ok {
+		if c, ok := p.raw.(*chain.Chain); ok {
+			return c, true
+		}
+	}
+	return nil, false
 }
 
 func (e *Engine) bypassSocketControl() func(network, address string, c syscall.RawConn) error {
@@ -677,31 +870,15 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	var baseRT http.RoundTripper
-	if tr, ok := st.httpClients[outboundName]; ok {
-		baseRT = tr
-	} else {
-		idleTimeout := st.cfg.IdleTimeout
-		if idleTimeout <= 0 {
-			idleTimeout = 90 * time.Second
-		}
-		baseRT = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialWithOptionalPool(ctx, dialer, network, addr, subj, host)
-			},
-			IdleConnTimeout:       idleTimeout,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			ForceAttemptHTTP2:     true,
-		}
-	}
+	baseRT := st.getOrCreateTransport(outboundName, dialer)
 
 	effectiveRT := wrapRoundTripper(st, baseRT)
 
 	start := time.Now()
 	rt.engine.totalReqs.Add(1)
 	rt.engine.activeConns.Add(1)
-	ctx := chaos.WithSubject(chaos.WithOutbound(req.Context(), outboundName), subj.ID)
+	ctx := WithContextSubject(req.Context(), subj)
+	ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
 	ctx = vcr.WithSubject(ctx, subj.ID)
 	resp, err := effectiveRT.RoundTrip(req.WithContext(ctx))
 	rt.engine.activeConns.Add(-1)
@@ -886,6 +1063,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 			TLSHandshakeTimeout: 10 * time.Second,
 			ForceAttemptHTTP2:   false,
 		}
+		defer mitmTransport.CloseIdleConnections()
 		mitmRT := wrapRoundTripper(st, mitmTransport)
 		st.mitm.ServeConnect(w, r, dialUpstream, mitmRT)
 		e.emit(pipeline.TrafficEvent{
@@ -1035,13 +1213,13 @@ func buildRuntimeState(
 		return nil, err
 	}
 	var dialControl func(string, string, syscall.RawConn) error
-	var dnsBypassControl func(string, string, syscall.RawConn) error
+	var bypassCtrl func(string, string, syscall.RawConn) error
 	if controlFor != nil {
 		dialControl = controlFor(guard)
-		dnsBypassControl = controlFor(nil)
+		bypassCtrl = controlFor(nil)
 	}
 
-	resolver, err := buildDNSResolver(cfg.DNS, dnsBypassControl)
+	resolver, err := buildDNSResolver(cfg.DNS, bypassCtrl)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,6 +1233,7 @@ func buildRuntimeState(
 	validOutbounds := map[string]struct{}{
 		"block": {},
 	}
+	var closers []io.Closer
 
 	// Build concrete outbounds first so chain, pool, and graph outbounds can reference them.
 	for _, ob := range cfg.Outbounds {
@@ -1076,13 +1255,38 @@ func buildRuntimeState(
 			Timeout:            cfg.DialTimeout,
 			Guard:              guard,
 			Control:            dialControl,
+			PacketControl:      bypassCtrl,
 			Resolver:           resolver,
+			Transport:          ob.Transport,
+			Path:               ob.Path,
+			HostHeader:         ob.HostHeader,
+			Headers:            ob.Headers,
+			ALPN:               ob.ALPN,
+			Fingerprint:        ob.Fingerprint,
+			Method:             ob.Method,
+			UUID:               ob.UUID,
+			Flow:               ob.Flow,
+			PublicKey:          ob.PublicKey,
+			PrivateKey:         ob.PrivateKey,
+			Passphrase:         ob.Passphrase,
+			PreSharedKey:       ob.PreSharedKey,
+			ShortID:            ob.ShortID,
+			KnownHosts:         ob.KnownHosts,
+			Endpoint:           ob.Endpoint,
+			LocalIPs:           ob.LocalIPs,
+			DNSServers:         ob.DNSServers,
+			MTU:                ob.MTU,
+			KeepAlive:          ob.KeepAlive,
+			Options:            ob.Options,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("trectacore: build outbound %q: %w", ob.Name, err)
 		}
 		rawOutbounds[ob.Name] = d
-		outbounds[ob.Name] = chaosMW.WrapDialer(d)
+		if c, ok := d.(io.Closer); ok {
+			closers = append(closers, c)
+		}
+		outbounds[ob.Name] = wrapDialerWithChaos(chaosMW, d)
 		validOutbounds[ob.Name] = struct{}{}
 	}
 
@@ -1108,7 +1312,7 @@ func buildRuntimeState(
 			return nil, fmt.Errorf("trectacore: build chain %q: %w", ob.Name, err)
 		}
 		rawOutbounds[ob.Name] = c
-		outbounds[ob.Name] = chaosMW.WrapDialer(c)
+		outbounds[ob.Name] = wrapDialerWithChaos(chaosMW, c)
 		validOutbounds[ob.Name] = struct{}{}
 	}
 
@@ -1169,19 +1373,23 @@ func buildRuntimeState(
 	// Ensure default "direct" exists when config omits explicit outbounds.
 	if len(outbounds) == 0 && len(graphs) == 0 {
 		d, err := reg.Build(transport.Spec{
-			Name:     "direct",
-			Type:     "direct",
-			Timeout:  cfg.DialTimeout,
-			Guard:    guard,
-			Control:  dialControl,
-			Resolver: resolver,
+			Name:          "direct",
+			Type:          "direct",
+			Timeout:       cfg.DialTimeout,
+			Guard:         guard,
+			Control:       dialControl,
+			PacketControl: bypassCtrl,
+			Resolver:      resolver,
 		})
 		if err != nil {
 			return nil, err
 		}
 		rawOutbounds["direct"] = d
+		if c, ok := d.(io.Closer); ok {
+			closers = append(closers, c)
+		}
 		outboundCfgByName["direct"] = OutboundConfig{Name: "direct", Type: "direct"}
-		outbounds["direct"] = chaosMW.WrapDialer(d)
+		outbounds["direct"] = wrapDialerWithChaos(chaosMW, d)
 		validOutbounds["direct"] = struct{}{}
 	}
 
@@ -1207,25 +1415,7 @@ func buildRuntimeState(
 
 	httpClients := make(map[string]*http.Transport, len(outbounds))
 	for name, dialer := range outbounds {
-		d := dialer
-		httpClients[name] = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if p, isPool := d.(*pool.Pool); isPool {
-					subj, _ := SubjectFromContext(ctx)
-					key := subj.StickyKey
-					if key == "" {
-						key = addr
-					}
-					c, _, err := p.DialWithKey(ctx, network, addr, key)
-					return c, err
-				}
-				return d.DialContext(ctx, network, addr)
-			},
-			IdleConnTimeout:       idleTimeout,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			ForceAttemptHTTP2:     true,
-		}
+		httpClients[name] = newOutboundHTTPTransport(dialer, idleTimeout)
 	}
 
 	vcrMode := vcr.Mode(strings.ToLower(strings.TrimSpace(cfg.VCR.Mode)))
@@ -1282,6 +1472,7 @@ func buildRuntimeState(
 		graphs:         graphs,
 		validOutbounds: validOutbounds,
 		httpClients:    httpClients,
+		closers:        closers,
 		chaos:          chaosMW,
 		vcrMode:        vcrMode,
 		vcrStore:       vcrStore,
@@ -1594,9 +1785,99 @@ func buildDynamicChain(st *runtimeState, hopNames []string, _ router.Input) (tra
 		return nil, fmt.Errorf("trectacore: build dynamic chain: %w", err)
 	}
 	if st.chaos != nil {
-		return st.chaos.WrapDialer(c), nil
+		return wrapDialerWithChaos(st.chaos, c), nil
 	}
 	return c, nil
+}
+
+func newOutboundHTTPTransport(d transport.Dialer, idleTimeout time.Duration) *http.Transport {
+	if idleTimeout <= 0 {
+		idleTimeout = 90 * time.Second
+	}
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if p, isPool := d.(*pool.Pool); isPool {
+				subj, _ := SubjectFromContext(ctx)
+				key := subj.StickyKey
+				if key == "" {
+					key = addr
+				}
+				c, _, err := p.DialWithKey(ctx, network, addr, key)
+				return c, err
+			}
+			return d.DialContext(ctx, network, addr)
+		},
+		IdleConnTimeout:       idleTimeout,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+type nopPacketCheckDialer struct{}
+
+func (nopPacketCheckDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, nil
+}
+
+type packetChaosDialer struct {
+	transport.Dialer
+	raw        transport.Dialer
+	chaosCheck transport.Dialer
+	pkt        transport.PacketDialer
+}
+
+func (p *packetChaosDialer) DialPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	if p.chaosCheck != nil {
+		if _, err := p.chaosCheck.DialContext(ctx, "udp", addr); err != nil {
+			return nil, err
+		}
+	}
+	return p.pkt.DialPacket(ctx, addr)
+}
+
+func wrapDialerWithChaos(mw *chaos.Middleware, d transport.Dialer) transport.Dialer {
+	if mw == nil {
+		return d
+	}
+	wrapped := mw.WrapDialer(d)
+	if wrapped == d {
+		return d
+	}
+	if pd, ok := d.(transport.PacketDialer); ok {
+		return &packetChaosDialer{
+			Dialer:     wrapped,
+			raw:        d,
+			chaosCheck: mw.WrapDialer(nopPacketCheckDialer{}),
+			pkt:        pd,
+		}
+	}
+	if c, ok := d.(*chain.Chain); ok {
+		return &packetChaosDialer{
+			Dialer:     wrapped,
+			raw:        c,
+			chaosCheck: mw.WrapDialer(nopPacketCheckDialer{}),
+			pkt:        chainPacketAdapter{c: c, chaosCheck: mw.WrapDialer(nopPacketCheckDialer{})},
+		}
+	}
+	return wrapped
+}
+
+type chainPacketAdapter struct {
+	c          *chain.Chain
+	chaosCheck transport.Dialer
+}
+
+func (a chainPacketAdapter) DialPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	conn, err := a.c.DialContext(ctx, "udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if pc, ok := conn.(net.PacketConn); ok {
+		return pc, nil
+	}
+	_ = conn.Close()
+	return nil, ErrUDPUnsupported
 }
 
 func wrapRoundTripper(st *runtimeState, base http.RoundTripper) http.RoundTripper {

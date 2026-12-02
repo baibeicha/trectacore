@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/router"
 	"github.com/baibeicha/trectacore/ssrf"
+	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/transport/socks5"
 	"github.com/baibeicha/trectacore/vcr"
 )
@@ -741,4 +743,241 @@ func TestEngineDialTargetPacketPoliciesAndBypassIfIndex(t *testing.T) {
 		t.Fatalf("direct DialTargetPacket failed: %v", err)
 	}
 	_ = pc.Close()
+}
+
+type mockUDPEchoPacketConn struct {
+	net.PacketConn
+	payload []byte
+	mu      sync.Mutex
+}
+
+func (m *mockUDPEchoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.payload) == 0 {
+		return 0, nil, io.EOF
+	}
+	n := copy(p, m.payload)
+	m.payload = nil
+	return n, &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}, nil
+}
+
+func (m *mockUDPEchoPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	m.mu.Lock()
+	m.payload = append([]byte(nil), p...)
+	m.mu.Unlock()
+	return len(p), nil
+}
+
+func (m *mockUDPEchoPacketConn) Close() error                       { return nil }
+func (m *mockUDPEchoPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345} }
+func (m *mockUDPEchoPacketConn) SetDeadline(time.Time) error      { return nil }
+func (m *mockUDPEchoPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (m *mockUDPEchoPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+type mockStatefulDialer struct {
+	spec       transport.Spec
+	failPacket bool
+	closed     atomic.Bool
+	closeCh    chan struct{}
+	closeOnce  sync.Once
+}
+
+func (m *mockStatefulDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func (m *mockStatefulDialer) DialPacket(context.Context, string) (net.PacketConn, error) {
+	if m.failPacket {
+		return nil, errors.New("mock udp fail")
+	}
+	return &mockUDPEchoPacketConn{}, nil
+}
+
+func (m *mockStatefulDialer) Close() error {
+	m.closed.Store(true)
+	if m.closeCh != nil {
+		m.closeOnce.Do(func() { close(m.closeCh) })
+	}
+	return nil
+}
+
+func TestEngineDialTargetPacketViaPacketDialerAndPool(t *testing.T) {
+	reg := trectacore.DefaultRegistry()
+	var capturedSpec transport.Spec
+	reg.Register("mockpkt", func(spec transport.Spec) (transport.Dialer, error) {
+		if spec.Addr == "capture" {
+			capturedSpec = spec
+		}
+		return &mockStatefulDialer{
+			spec:       spec,
+			failPacket: spec.Addr == "fail",
+		}, nil
+	})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{
+			Name:      "pkt-ok",
+			Type:      "mockpkt",
+			Addr:      "capture",
+			Transport: "ws",
+			Path:      "/udp",
+			ALPN:      []string{"h2"},
+			UUID:      "u-123",
+			PublicKey: "pk-456",
+		},
+		{Name: "pkt-fail", Type: "mockpkt", Addr: "fail"},
+		{
+			Name: "pkt-pool",
+			Type: "pool",
+			Pool: &trectacore.PoolConfig{
+				Strategy:      "round-robin",
+				FailThreshold: 3,
+				Members:       []string{"pkt-fail", "pkt-ok"},
+			},
+		},
+		{
+			Name: "pkt-graph",
+			Type: "graph",
+			Graph: &trectacore.GraphConfig{
+				Entry: "start",
+				Nodes: map[string]trectacore.GraphNodeConfig{
+					"start": {Default: "pkt-ok"},
+				},
+			},
+		},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{Match: trectacore.MatchRule{ExactDomains: []string{"pool.udp.test"}}, Outbound: "pkt-pool"},
+		{Match: trectacore.MatchRule{ExactDomains: []string{"graph.udp.test"}}, Outbound: "pkt-graph"},
+	}
+	cfg.DefaultOutbound = "pkt-ok"
+
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	if capturedSpec.UUID != "u-123" || capturedSpec.PublicKey != "pk-456" || capturedSpec.Transport != "ws" || capturedSpec.PacketControl == nil {
+		t.Fatalf("expected extended Spec fields and PacketControl to be passed, got %+v", capturedSpec)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := eng.SubscribeEvents(ctx)
+
+	// 1. Pool failover + UDP TrafficEvent on Close
+	pc, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "pool.udp.test:53")
+	if err != nil {
+		t.Fatalf("pool DialTargetPacket failed: %v", err)
+	}
+	if snap := eng.Snapshot(); snap.ActiveConns != 1 {
+		t.Fatalf("expected ActiveConns=1 while packet conn open, got %d", snap.ActiveConns)
+	}
+	if _, err := pc.WriteTo([]byte("ping"), &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("ReadFrom: n=%d err=%v data=%q", n, err, buf[:n])
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if snap := eng.Snapshot(); snap.ActiveConns != 0 {
+		t.Fatalf("expected ActiveConns=0 after Close, got %d", snap.ActiveConns)
+	}
+
+	select {
+	case ev := <-events:
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-pool/pkt-ok" || ev.BytesOut != 4 || ev.BytesIn != 4 {
+			t.Fatalf("unexpected UDP TrafficEvent: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for UDP TrafficEvent")
+	}
+
+	// 2. Graph routing to PacketDialer
+	gpc, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "graph.udp.test:443")
+	if err != nil {
+		t.Fatalf("graph DialTargetPacket failed: %v", err)
+	}
+	_ = gpc.Close()
+	select {
+	case ev := <-events:
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-graph->[pkt-ok]" {
+			t.Fatalf("unexpected graph UDP TrafficEvent: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for graph UDP TrafficEvent")
+	}
+}
+
+func TestEngineReloadAndShutdownCloserDrain(t *testing.T) {
+	reg := trectacore.DefaultRegistry()
+	var mu sync.Mutex
+	var dialers []*mockStatefulDialer
+	reg.Register("stateful", func(spec transport.Spec) (transport.Dialer, error) {
+		d := &mockStatefulDialer{
+			spec:    spec,
+			closeCh: make(chan struct{}),
+		}
+		mu.Lock()
+		dialers = append(dialers, d)
+		mu.Unlock()
+		return d, nil
+	})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = []trectacore.OutboundConfig{{Name: "s1", Type: "stateful"}}
+	cfg.DefaultOutbound = "s1"
+
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Hold an active packet connection open across Reload.
+	pc, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "example.com:443")
+	if err != nil {
+		t.Fatalf("DialTargetPacket: %v", err)
+	}
+
+	cfg2 := trectacore.DefaultConfig()
+	cfg2.Outbounds = []trectacore.OutboundConfig{{Name: "s1", Type: "stateful"}}
+	cfg2.DefaultOutbound = "s1"
+	if err := eng.Reload(cfg2); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	mu.Lock()
+	first, second := dialers[0], dialers[1]
+	mu.Unlock()
+
+	if first.closed.Load() {
+		t.Fatal("expected old closer outbound to remain open while ActiveConns > 0")
+	}
+
+	// Closing the active connection should let the drained old outbound close.
+	_ = pc.Close()
+	select {
+	case <-first.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drained outbound Close after Reload")
+	}
+
+	if second.closed.Load() {
+		t.Fatal("expected active outbound to remain open before Shutdown")
+	}
+	if err := eng.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !second.closed.Load() {
+		t.Fatal("expected active outbound to be closed on Shutdown")
+	}
 }

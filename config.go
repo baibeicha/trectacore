@@ -109,19 +109,40 @@ type SubjectConfig struct {
 
 // OutboundConfig defines an upstream transport, proxy chain, DAG graph, or balanced pool.
 type OutboundConfig struct {
-	Name               string       `json:"name" yaml:"name"`
-	Type               string       `json:"type" yaml:"type"` // "direct" | "pool" | "block" | "http" | "https" | "socks5" | "chain" | "graph"
-	Addr               string       `json:"addr" yaml:"addr"`
-	LocalAddr          string       `json:"local_addr" yaml:"local_addr"`
-	Username           string       `json:"username,omitempty" yaml:"username,omitempty"`
-	Password           string       `json:"password,omitempty" yaml:"password,omitempty"`
-	Bearer             string       `json:"bearer,omitempty" yaml:"bearer,omitempty"`
-	TLS                bool         `json:"tls,omitempty" yaml:"tls,omitempty"`
-	ServerName         string       `json:"server_name,omitempty" yaml:"server_name,omitempty"`
-	InsecureSkipVerify bool         `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
-	Chain              []string     `json:"chain,omitempty" yaml:"chain,omitempty"`
-	Pool               *PoolConfig  `json:"pool,omitempty" yaml:"pool,omitempty"`
-	Graph              *GraphConfig `json:"graph,omitempty" yaml:"graph,omitempty"`
+	Name               string            `json:"name" yaml:"name"`
+	Type               string            `json:"type" yaml:"type"` // "direct" | "pool" | "block" | "http" | "https" | "socks5" | "trojan" | "vless" | "shadowsocks" | "ssh" | "wireguard" | "masque" | "chain" | "graph"
+	Addr               string            `json:"addr" yaml:"addr"`
+	LocalAddr          string            `json:"local_addr" yaml:"local_addr"`
+	Username           string            `json:"username,omitempty" yaml:"username,omitempty"`
+	Password           string            `json:"password,omitempty" yaml:"password,omitempty"`
+	Bearer             string            `json:"bearer,omitempty" yaml:"bearer,omitempty"`
+	TLS                bool              `json:"tls,omitempty" yaml:"tls,omitempty"`
+	ServerName         string            `json:"server_name,omitempty" yaml:"server_name,omitempty"`
+	InsecureSkipVerify bool              `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
+	Transport          string            `json:"transport,omitempty" yaml:"transport,omitempty"`
+	Path               string            `json:"path,omitempty" yaml:"path,omitempty"`
+	HostHeader         string            `json:"host_header,omitempty" yaml:"host_header,omitempty"`
+	Headers            map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	ALPN               []string          `json:"alpn,omitempty" yaml:"alpn,omitempty"`
+	Fingerprint        string            `json:"fingerprint,omitempty" yaml:"fingerprint,omitempty"`
+	Method             string            `json:"method,omitempty" yaml:"method,omitempty"`
+	UUID               string            `json:"uuid,omitempty" yaml:"uuid,omitempty"`
+	Flow               string            `json:"flow,omitempty" yaml:"flow,omitempty"`
+	PublicKey          string            `json:"public_key,omitempty" yaml:"public_key,omitempty"`
+	PrivateKey         string            `json:"private_key,omitempty" yaml:"private_key,omitempty"`
+	Passphrase         string            `json:"passphrase,omitempty" yaml:"passphrase,omitempty"`
+	PreSharedKey       string            `json:"preshared_key,omitempty" yaml:"preshared_key,omitempty"`
+	ShortID            string            `json:"short_id,omitempty" yaml:"short_id,omitempty"`
+	KnownHosts         string            `json:"known_hosts,omitempty" yaml:"known_hosts,omitempty"`
+	Endpoint           string            `json:"endpoint,omitempty" yaml:"endpoint,omitempty"`
+	LocalIPs           []string          `json:"local_ips,omitempty" yaml:"local_ips,omitempty"`
+	DNSServers         []string          `json:"dns_servers,omitempty" yaml:"dns_servers,omitempty"`
+	MTU                int               `json:"mtu,omitempty" yaml:"mtu,omitempty"`
+	KeepAlive          time.Duration     `json:"keep_alive,omitempty" yaml:"keep_alive,omitempty"`
+	Options            map[string]any    `json:"options,omitempty" yaml:"options,omitempty"`
+	Chain              []string          `json:"chain,omitempty" yaml:"chain,omitempty"`
+	Pool               *PoolConfig       `json:"pool,omitempty" yaml:"pool,omitempty"`
+	Graph              *GraphConfig      `json:"graph,omitempty" yaml:"graph,omitempty"`
 }
 
 // GraphConfig defines a conditional multi-hop proxy routing DAG.

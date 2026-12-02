@@ -24,6 +24,11 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// PacketDialer establishes outbound UDP/packet associations.
+type PacketDialer interface {
+	DialPacket(ctx context.Context, addr string) (net.PacketConn, error)
+}
+
 // Spec carries generic configuration values passed to transport factories.
 type Spec struct {
 	Name               string
@@ -39,7 +44,32 @@ type Spec struct {
 	Timeout            time.Duration
 	Guard              *ssrf.Guard
 	Control            func(network, address string, c syscall.RawConn) error
+	PacketControl      func(network, address string, c syscall.RawConn) error
 	Resolver           dns.Resolver
+	BaseDialer         Dialer
+
+	// Extended transport & tunneling fields (Phase 2).
+	Transport    string
+	Path         string
+	HostHeader   string
+	Headers      map[string]string
+	ALPN         []string
+	Fingerprint  string
+	Method       string
+	UUID         string
+	Flow         string
+	PublicKey    string
+	PrivateKey   string
+	Passphrase   string
+	PreSharedKey string
+	ShortID      string
+	KnownHosts   string
+	Endpoint     string
+	LocalIPs     []string
+	DNSServers   []string
+	MTU          int
+	KeepAlive    time.Duration
+	Options      map[string]any
 }
 
 // Factory constructs a Dialer from a transport Spec.
@@ -47,8 +77,11 @@ type Factory func(spec Spec) (Dialer, error)
 
 // DirectDialer connects directly to target hosts while enforcing SSRF policies.
 type DirectDialer struct {
-	dialer   net.Dialer
-	resolver dns.Resolver
+	dialer        net.Dialer
+	packetControl func(network, address string, c syscall.RawConn) error
+	localIP       net.IP
+	guard         *ssrf.Guard
+	resolver      dns.Resolver
 }
 
 // NewDirectDialer creates a DirectDialer protected by guard.
@@ -58,12 +91,14 @@ func NewDirectDialer(spec Spec) (*DirectDialer, error) {
 		timeout = 10 * time.Second
 	}
 
+	var localIP net.IP
 	var localAddr net.Addr
 	if strings.TrimSpace(spec.LocalAddr) != "" {
 		ip := net.ParseIP(strings.TrimSpace(spec.LocalAddr))
 		if ip == nil {
 			return nil, fmt.Errorf("transport: invalid local_addr %q", spec.LocalAddr)
 		}
+		localIP = ip
 		localAddr = &net.TCPAddr{IP: ip}
 	}
 
@@ -79,9 +114,30 @@ func NewDirectDialer(spec Spec) (*DirectDialer, error) {
 	}
 
 	return &DirectDialer{
-		dialer:   d,
-		resolver: spec.Resolver,
+		dialer:        d,
+		packetControl: spec.PacketControl,
+		localIP:       localIP,
+		guard:         spec.Guard,
+		resolver:      spec.Resolver,
 	}, nil
+}
+
+// DialPacket opens an unbound local UDP PacketConn honoring LocalAddr and PacketControl.
+func (d *DirectDialer) DialPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	if d.guard != nil && addr != "" {
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			if ip, err := net.ParseIP(strings.Trim(host, "[]")), error(nil); ip != nil && err == nil {
+				// Leave full SSRF check to Engine.DialTargetPacket or CheckAddr when netip parses.
+				_ = ip
+			}
+		}
+	}
+	laddr := ":0"
+	if len(d.localIP) > 0 {
+		laddr = net.JoinHostPort(d.localIP.String(), "0")
+	}
+	lc := net.ListenConfig{Control: d.packetControl}
+	return lc.ListenPacket(ctx, "udp", laddr)
 }
 
 // DialContext opens a direct socket connection after enforcing SSRF controls.

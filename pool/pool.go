@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -27,6 +28,14 @@ const (
 
 // ErrNoMembers is returned when a pool has no configured outbound members.
 var ErrNoMembers = errors.New("pool: no members configured")
+
+// ErrPacketUnsupported is returned when no pool member implements transport.PacketDialer.
+var ErrPacketUnsupported = errors.New("pool: no member supports packet dialing")
+
+const (
+	defaultMaxStickyEntries = 4096
+	stickyEvictInterval     = 64
+)
 
 // MemberSpec defines a single outbound member in a Pool.
 type MemberSpec struct {
@@ -64,10 +73,16 @@ type Pool struct {
 	members       []*memberState
 	rr            atomic.Uint64
 
-	stickyMu sync.RWMutex
-	sticky   map[string]stickyEntry
-	now      func() time.Time
+	stickyMu     sync.RWMutex
+	sticky       map[string]stickyEntry
+	stickyWrites uint64
+	now          func() time.Time
 }
+
+var (
+	_ transport.PacketDialer = (*Pool)(nil)
+	_ io.Closer              = (*Pool)(nil)
+)
 
 // New creates a Pool from member specs and options.
 func New(members []MemberSpec, opts Options) (*Pool, error) {
@@ -115,18 +130,88 @@ func (p *Pool) DialContext(ctx context.Context, network, addr string) (net.Conn,
 }
 
 // DialWithKey dials through a selected pool member and returns the member name used.
+// If the picked member fails, it retries other healthy (non-quarantined) members once.
 func (p *Pool) DialWithKey(ctx context.Context, network, addr, key string) (net.Conn, string, error) {
-	idx := p.pickIndex(key)
-	m := p.members[idx]
+	candidates := p.candidateIndices(key)
+	var lastErr error
+	var lastName string
 
-	start := p.now()
-	conn, err := m.dialer.DialContext(ctx, network, addr)
-	if err != nil {
+	for i, idx := range candidates {
+		if i > 0 && ctx != nil && ctx.Err() != nil {
+			break
+		}
+		m := p.members[idx]
+		start := p.now()
+		conn, err := m.dialer.DialContext(ctx, network, addr)
+		if err == nil {
+			p.recordSuccess(m, p.now().Sub(start))
+			if i > 0 && p.strategy == StrategyStickySession && key != "" {
+				p.setSticky(key, idx, p.now().UnixNano())
+			}
+			return conn, m.name, nil
+		}
 		p.recordFailure(m)
-		return nil, m.name, err
+		lastErr = err
+		lastName = m.name
 	}
-	p.recordSuccess(m, p.now().Sub(start))
-	return conn, m.name, nil
+	return nil, lastName, lastErr
+}
+
+// DialPacket satisfies transport.PacketDialer using the target addr as the routing key.
+func (p *Pool) DialPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	pc, _, err := p.DialPacketWithKey(ctx, addr, addr)
+	return pc, err
+}
+
+// DialPacketWithKey opens a packet association through a selected pool member and
+// returns the member name used. If the picked member fails, it retries other healthy
+// members once before failing.
+func (p *Pool) DialPacketWithKey(ctx context.Context, addr, key string) (net.PacketConn, string, error) {
+	candidates := p.candidateIndices(key)
+	var lastErr error
+	var lastName string
+	sawPacketDialer := false
+
+	for i, idx := range candidates {
+		m := p.members[idx]
+		pd, ok := m.dialer.(transport.PacketDialer)
+		if !ok {
+			continue
+		}
+		sawPacketDialer = true
+		if i > 0 && ctx != nil && ctx.Err() != nil {
+			break
+		}
+		start := p.now()
+		pc, err := pd.DialPacket(ctx, addr)
+		if err == nil {
+			p.recordSuccess(m, p.now().Sub(start))
+			if i > 0 && p.strategy == StrategyStickySession && key != "" {
+				p.setSticky(key, idx, p.now().UnixNano())
+			}
+			return pc, m.name, nil
+		}
+		p.recordFailure(m)
+		lastErr = err
+		lastName = m.name
+	}
+	if !sawPacketDialer {
+		return nil, "", ErrPacketUnsupported
+	}
+	return nil, lastName, lastErr
+}
+
+// Close closes any member dialers implementing io.Closer.
+func (p *Pool) Close() error {
+	var errs []error
+	for _, m := range p.members {
+		if c, ok := m.dialer.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // IsHealthy reports whether the named pool member is currently outside quarantine.
@@ -186,12 +271,7 @@ func (p *Pool) pickIndex(key string) int {
 				return entry.memberIdx
 			}
 			chosen := healthy[hashKey(key)%uint64(len(healthy))]
-			p.stickyMu.Lock()
-			p.sticky[key] = stickyEntry{
-				memberIdx: chosen,
-				expiresAt: nowNano + p.stickyTTL.Nanoseconds(),
-			}
-			p.stickyMu.Unlock()
+			p.setSticky(key, chosen, nowNano)
 			return chosen
 		}
 		fallthrough
@@ -200,6 +280,54 @@ func (p *Pool) pickIndex(key string) int {
 		n := p.rr.Add(1) - 1
 		return healthy[n%uint64(len(healthy))]
 	}
+}
+
+func (p *Pool) candidateIndices(key string) []int {
+	primary := p.pickIndex(key)
+	n := len(p.members)
+	if n <= 1 {
+		return []int{primary}
+	}
+	nowNano := p.now().UnixNano()
+	candidates := make([]int, 1, n)
+	candidates[0] = primary
+	for off := 1; off < n; off++ {
+		idx := (primary + off) % n
+		if p.members[idx].quarantineUntil.Load() <= nowNano {
+			candidates = append(candidates, idx)
+		}
+	}
+	return candidates
+}
+
+func (p *Pool) setSticky(key string, memberIdx int, nowNano int64) {
+	p.stickyMu.Lock()
+	p.stickyWrites++
+	if p.stickyWrites%stickyEvictInterval == 0 || len(p.sticky) >= defaultMaxStickyEntries {
+		for k, entry := range p.sticky {
+			if entry.expiresAt <= nowNano {
+				delete(p.sticky, k)
+			}
+		}
+		if len(p.sticky) >= defaultMaxStickyEntries {
+			toDrop := len(p.sticky) - defaultMaxStickyEntries + 1
+			for k := range p.sticky {
+				if k == key {
+					continue
+				}
+				delete(p.sticky, k)
+				toDrop--
+				if toDrop <= 0 {
+					break
+				}
+			}
+		}
+	}
+	p.sticky[key] = stickyEntry{
+		memberIdx: memberIdx,
+		expiresAt: nowNano + p.stickyTTL.Nanoseconds(),
+	}
+	p.stickyMu.Unlock()
 }
 
 func (p *Pool) recordSuccess(m *memberState, latency time.Duration) {

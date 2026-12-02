@@ -59,6 +59,8 @@ type Dialer struct {
 	baseDialer transport.Dialer
 }
 
+var _ transport.PacketDialer = (*Dialer)(nil)
+
 // New creates a SOCKS5 Dialer from cfg.
 func New(cfg Config) (*Dialer, error) {
 	rawAddr := strings.TrimSpace(cfg.Addr)
@@ -224,6 +226,11 @@ func (d *Dialer) DialOnConn(ctx context.Context, conn net.Conn, network, addr st
 	default:
 		return nil, fmt.Errorf("socks5: unsupported network %q", network)
 	}
+}
+
+// DialPacket implements transport.PacketDialer by opening a SOCKS5 UDP association.
+func (d *Dialer) DialPacket(ctx context.Context, _ string) (net.PacketConn, error) {
+	return d.UDPAssociate(ctx)
 }
 
 // UDPAssociate opens a SOCKS5 UDP association and returns a PacketConn that
