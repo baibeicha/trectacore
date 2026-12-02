@@ -322,7 +322,9 @@ func (p *FakeIPPool) HandleDNSQuery(ctx context.Context, query []byte, fallback 
 	if err != nil {
 		return buildDNSResponse(id, reqFlags, dnsRcodeServFail, question, nil, p.ttl), nil
 	}
-	return buildDNSResponse(id, reqFlags, dnsRcodeNoError, question, []netip.Addr{ip}, p.ttl), nil
+	var one [1]netip.Addr
+	one[0] = ip
+	return buildDNSResponse(id, reqFlags, dnsRcodeNoError, question, one[:], p.ttl), nil
 }
 
 func buildDNSResponse(id, reqFlags, rcode uint16, question []byte, addrs []netip.Addr, ttl uint32) []byte {
@@ -372,7 +374,8 @@ func buildDNSResponse(id, reqFlags, rcode uint16, question []byte, addrs []netip
 }
 
 func parseDNSName(msg []byte, offset int) (string, int, error) {
-	var labels []string
+	var stack [256]byte
+	out := stack[:0]
 	cur := offset
 	endOffset := -1
 	jumps := 0
@@ -406,10 +409,21 @@ func parseDNSName(msg []byte, offset int) (string, int, error) {
 		if length > 63 || cur+1+length > len(msg) {
 			return "", 0, ErrInvalidDNSQuery
 		}
-		labels = append(labels, string(msg[cur+1:cur+1+length]))
+		if len(out) > 0 {
+			out = append(out, '.')
+		}
+		if len(out)+length > 1024 {
+			return "", 0, ErrInvalidDNSQuery
+		}
+		for _, c := range msg[cur+1 : cur+1+length] {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			out = append(out, c)
+		}
 		cur += 1 + length
 	}
-	return strings.ToLower(strings.Join(labels, ".")), endOffset, nil
+	return string(out), endOffset, nil
 }
 
 func normalizeDomain(d string) string {

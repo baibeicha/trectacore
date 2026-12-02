@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/process"
@@ -94,8 +95,32 @@ type GraphNode struct {
 // Graph evaluates a directed acyclic graph of GraphNodes to resolve an ordered
 // list of outbound hops.
 type Graph struct {
-	Entry string
-	Nodes map[string]GraphNode
+	Entry       string
+	Nodes       map[string]GraphNode
+	compileOnce sync.Once
+}
+
+// Compile pre-compiles all node routing rules in g so subsequent Resolve calls
+// avoid per-request regex and CIDR compilation. Safe to call concurrently.
+func (g *Graph) Compile() {
+	if g == nil {
+		return
+	}
+	g.compileOnce.Do(func() {
+		for name, node := range g.Nodes {
+			if len(node.Rules) == 0 {
+				continue
+			}
+			compiledRules := make([]RuleSpec, len(node.Rules))
+			for i := range node.Rules {
+				r := node.Rules[i]
+				r.compiled = compileRule(r)
+				compiledRules[i] = r
+			}
+			node.Rules = compiledRules
+			g.Nodes[name] = node
+		}
+	})
 }
 
 // Router performs fast, immutable policy authorization and rule matching.
@@ -270,8 +295,9 @@ func (r *Router) Match(in Input, validOutbounds map[string]struct{}) string {
 	}
 	ctx := prepareMatchInput(in)
 
-	for _, rule := range r.rules {
-		if matchesCompiledRule(compileRule(rule), ctx) {
+	for i := range r.rules {
+		rule := &r.rules[i]
+		if matchesCompiledRule(compileRule(*rule), &ctx) {
 			return rule.Outbound
 		}
 	}
@@ -294,9 +320,12 @@ func (g *Graph) Resolve(in Input, validOutbounds map[string]struct{}) ([]string,
 	if len(g.Nodes) == 0 {
 		return nil, errors.New("router: graph has no nodes")
 	}
+	g.Compile()
 
 	ctx := prepareMatchInput(in)
-	visited := make(map[string]bool, len(g.Nodes))
+	var visitedArr [8]string
+	visitedList := visitedArr[:0]
+	var visitedMap map[string]struct{}
 	hops := make([]string, 0, 4)
 
 	cur := g.Entry
@@ -304,19 +333,33 @@ func (g *Graph) Resolve(in Input, validOutbounds map[string]struct{}) ([]string,
 		if depth >= maxGraphDepth {
 			return nil, fmt.Errorf("router: graph max depth (%d) exceeded", maxGraphDepth)
 		}
-		if visited[cur] {
+		if visitedMap != nil {
+			if _, seen := visitedMap[cur]; seen {
+				return nil, fmt.Errorf("router: cycle detected at node %q", cur)
+			}
+			visitedMap[cur] = struct{}{}
+		} else if slices.Contains(visitedList, cur) {
 			return nil, fmt.Errorf("router: cycle detected at node %q", cur)
+		} else if len(visitedList) < cap(visitedList) {
+			visitedList = append(visitedList, cur)
+		} else {
+			visitedMap = make(map[string]struct{}, len(g.Nodes))
+			for _, v := range visitedList {
+				visitedMap[v] = struct{}{}
+			}
+			visitedMap[cur] = struct{}{}
 		}
+
 		node, ok := g.Nodes[cur]
 		if !ok {
 			return nil, fmt.Errorf("router: graph node %q not found", cur)
 		}
-		visited[cur] = true
 
 		matched := false
 		var nextNode string
-		for _, rule := range node.Rules {
-			if matchesCompiledRule(compileRule(rule), ctx) {
+		for i := range node.Rules {
+			rule := &node.Rules[i]
+			if matchesCompiledRule(compileRule(*rule), &ctx) {
 				matched = true
 				if rule.Outbound != "" {
 					if validOutbounds != nil {
@@ -378,7 +421,7 @@ type matchInput struct {
 	procPath    string
 }
 
-func prepareMatchInput(in Input) *matchInput {
+func prepareMatchInput(in Input) matchInput {
 	destIP := in.DestIP
 	if destIP.IsValid() && destIP.Is4In6() {
 		destIP = destIP.Unmap()
@@ -395,22 +438,47 @@ func prepareMatchInput(in Input) *matchInput {
 		}
 	}
 
-	return &matchInput{
+	return matchInput{
 		subjectID:   in.Subject.ID,
 		subjectTags: in.Subject.Tags,
 		host:        normalizeHost(in.Host),
 		port:        in.Port,
-		method:      strings.ToUpper(in.Method),
-		protocol:    strings.ToLower(strings.TrimSpace(in.Protocol)),
-		network:     strings.ToLower(strings.TrimSpace(in.Network)),
+		method:      fastToUpperASCII(in.Method),
+		protocol:    fastToLowerTrimASCII(in.Protocol),
+		network:     fastToLowerTrimASCII(in.Network),
 		destIP:      destIP,
 		clientIP:    clientIP,
 		rawURL:      in.URL,
 		path:        path,
 		headers:     in.Headers,
-		procName:    strings.ToLower(in.Process.Name),
+		procName:    fastToLowerASCII(in.Process.Name),
 		procPath:    in.Process.Path,
 	}
+}
+
+func fastToUpperASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 0x80 {
+			return strings.ToUpper(s)
+		}
+	}
+	return s
+}
+
+func fastToLowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func fastToLowerTrimASCII(s string) string {
+	s = strings.TrimSpace(s)
+	return fastToLowerASCII(s)
 }
 
 func (m *matchInput) getQuery() url.Values {

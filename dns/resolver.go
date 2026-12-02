@@ -32,7 +32,15 @@ const (
 	defaultMaxTTL       = 1 * time.Hour
 	maxUDPMessageSize   = 4096
 	maxDNSNameJumps     = 64
+	maxDNSCacheEntries  = 8192
 )
+
+var dnsUDPBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxUDPMessageSize)
+		return &b
+	},
+}
 
 var (
 	// ErrInvalidHost is returned when a host name is empty or malformed.
@@ -291,10 +299,25 @@ func (r *SplitResolver) putCached(key string, addrs []netip.Addr, ttl time.Durat
 	if ttl > r.maxTTL {
 		ttl = r.maxTTL
 	}
+	now := r.now()
 	r.cacheMu.Lock()
+	if len(r.cache) >= maxDNSCacheEntries {
+		for k, v := range r.cache {
+			if !now.Before(v.expiresAt) {
+				delete(r.cache, k)
+			}
+		}
+		// If still over budget after purging expired entries, trim arbitrarily to keep memory bounded.
+		for k := range r.cache {
+			if len(r.cache) < maxDNSCacheEntries {
+				break
+			}
+			delete(r.cache, k)
+		}
+	}
 	r.cache[key] = cacheEntry{
 		addrs:     append([]netip.Addr(nil), addrs...),
-		expiresAt: r.now().Add(ttl),
+		expiresAt: now.Add(ttl),
 	}
 	r.cacheMu.Unlock()
 }
@@ -477,12 +500,16 @@ func (r *SplitResolver) exchangeUDP(ctx context.Context, addr string, query []by
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, maxUDPMessageSize)
-	n, err := conn.Read(buf)
+	bp := dnsUDPBufPool.Get().(*[]byte)
+	n, err := conn.Read(*bp)
 	if err != nil {
+		dnsUDPBufPool.Put(bp)
 		return nil, err
 	}
-	return buf[:n], nil
+	resp := make([]byte, n)
+	copy(resp, (*bp)[:n])
+	dnsUDPBufPool.Put(bp)
+	return resp, nil
 }
 
 func (r *SplitResolver) exchangeTCP(ctx context.Context, addr string, query []byte) ([]byte, error) {

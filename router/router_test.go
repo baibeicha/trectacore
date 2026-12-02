@@ -284,3 +284,57 @@ func TestGraphResolveMultiHopAndCycle(t *testing.T) {
 		t.Fatal("expected error for missing node")
 	}
 }
+
+func BenchmarkRouterMatch(b *testing.B) {
+	rules := []RuleSpec{
+		{DomainSuffix: []string{".corp.internal"}, Ports: []uint16{443, 8443}, Outbound: "corp"},
+		{DomainKeywords: []string{"metrics"}, Protocols: []string{"http", "https"}, Outbound: "obs"},
+		{ExactDomains: []string{"api.ipify.org"}, Methods: []string{"GET", "CONNECT"}, Outbound: "edge"},
+	}
+	r := New(nil, rules, "direct")
+	valid := map[string]struct{}{"direct": {}, "corp": {}, "obs": {}, "edge": {}}
+	in := Input{
+		Protocol: "connect",
+		Network:  "tcp",
+		Method:   "CONNECT",
+		Host:     "api.ipify.org",
+		Port:     443,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if got := r.Match(in, valid); got != "edge" {
+			b.Fatalf("Match = %q, want edge", got)
+		}
+	}
+}
+
+func BenchmarkGraphResolve(b *testing.B) {
+	valid := map[string]struct{}{"edge": {}, "egress": {}, "direct": {}}
+	g := &Graph{
+		Entry: "start",
+		Nodes: map[string]GraphNode{
+			"start": {
+				Name:    "start",
+				Rules:   []RuleSpec{{Protocols: []string{"https"}, Outbound: "edge", Next: "end"}},
+				Default: "direct",
+			},
+			"end": {
+				Name:    "end",
+				Rules:   []RuleSpec{{DomainSuffix: []string{".org"}, Outbound: "egress"}},
+				Default: "direct",
+			},
+		},
+	}
+	g.Compile()
+	in := Input{Protocol: "https", Host: "api.ipify.org"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if hops, err := g.Resolve(in, valid); err != nil || len(hops) != 2 {
+			b.Fatalf("Resolve = %v, %v", hops, err)
+		}
+	}
+}

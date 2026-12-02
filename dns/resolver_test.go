@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -513,5 +514,23 @@ func TestSplitResolverErrorsAndLiterals(t *testing.T) {
 	}
 	if _, _, err := readDNSName(loopMsg, 12); err == nil {
 		t.Fatal("expected compression loop error")
+	}
+}
+
+func TestSplitResolverBoundedCache(t *testing.T) {
+	r, err := NewSplitResolver(Config{DefaultUpstreams: []string{"system"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("192.0.2.1")
+	total := maxDNSCacheEntries + 512
+	for i := 0; i < total; i++ {
+		r.putCached(fmt.Sprintf("ip4\x00host-%d.example.com", i), []netip.Addr{ip}, time.Minute)
+	}
+	r.cacheMu.RLock()
+	gotLen := len(r.cache)
+	r.cacheMu.RUnlock()
+	if gotLen > maxDNSCacheEntries {
+		t.Fatalf("cache grew beyond limit: len=%d max=%d", gotLen, maxDNSCacheEntries)
 	}
 }

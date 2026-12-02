@@ -188,6 +188,26 @@ func (i *Interceptor) ServeConnect(
 	i.serveHTTPSStream(r.Context(), tlsConn, targetAddr, host, r.Header.Get("X-Trecta-Subject"), rt)
 }
 
+var (
+	mitmRelayBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+	mitmReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 8*1024)
+		},
+	}
+)
+
+func copyStreamPooled(dst io.Writer, src io.Reader) {
+	bp := mitmRelayBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+	mitmRelayBufPool.Put(bp)
+}
+
 func (i *Interceptor) tunnel(
 	ctx context.Context,
 	clientConn net.Conn,
@@ -204,21 +224,18 @@ func (i *Interceptor) tunnel(
 	defer upConn.Close()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upConn, clientConn)
+		copyStreamPooled(upConn, clientConn)
 		if cw, ok := upConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, upConn)
-		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
+	copyStreamPooled(clientConn, upConn)
+	if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
 	wg.Wait()
 }
 
@@ -234,7 +251,12 @@ func (i *Interceptor) serveHTTPSStream(
 		rt = http.DefaultTransport
 	}
 
-	br := bufio.NewReader(tlsConn)
+	br := mitmReaderPool.Get().(*bufio.Reader)
+	br.Reset(tlsConn)
+	defer func() {
+		br.Reset(nil)
+		mitmReaderPool.Put(br)
+	}()
 	for {
 		req, err := http.ReadRequest(br)
 		if err != nil {

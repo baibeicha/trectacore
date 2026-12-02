@@ -147,6 +147,7 @@ type captureRing struct {
 	mu    sync.RWMutex
 	items []mitm.Exchange
 	cap   int
+	head  int
 }
 
 func newCaptureRing(capacity int) *captureRing {
@@ -157,37 +158,56 @@ func newCaptureRing(capacity int) *captureRing {
 }
 
 func (cr *captureRing) push(ex mitm.Exchange) {
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	if len(cr.items) >= cr.cap {
-		copy(cr.items, cr.items[1:])
-		cr.items[len(cr.items)-1] = ex
+	if cr.cap <= 0 {
 		return
 	}
-	cr.items = append(cr.items, ex)
+	cr.mu.Lock()
+	if len(cr.items) < cr.cap {
+		cr.items = append(cr.items, ex)
+	} else {
+		cr.items[cr.head] = ex
+		cr.head = (cr.head + 1) % cr.cap
+	}
+	cr.mu.Unlock()
 }
 
 func (cr *captureRing) list(limit int) []mitm.Exchange {
 	cr.mu.RLock()
 	defer cr.mu.RUnlock()
-	if len(cr.items) == 0 {
+	total := len(cr.items)
+	if total == 0 {
 		return nil
 	}
-	if limit <= 0 || limit > len(cr.items) {
-		limit = len(cr.items)
+	start := 0
+	if total == cr.cap {
+		start = cr.head
 	}
-	start := len(cr.items) - limit
-	out := make([]mitm.Exchange, limit)
-	copy(out, cr.items[start:])
+	if limit > 0 && limit < total {
+		start = (start + (total - limit)) % total
+		total = limit
+	}
+	out := make([]mitm.Exchange, total)
+	for i := range total {
+		out[i] = cr.items[(start+i)%len(cr.items)]
+	}
 	return out
 }
 
 func (cr *captureRing) find(id string) (mitm.Exchange, bool) {
 	cr.mu.RLock()
 	defer cr.mu.RUnlock()
-	for i := len(cr.items) - 1; i >= 0; i-- {
-		if cr.items[i].ID == id {
-			return cr.items[i], true
+	total := len(cr.items)
+	if total == 0 {
+		return mitm.Exchange{}, false
+	}
+	newestEnd := total
+	if total == cr.cap {
+		newestEnd = cr.head
+	}
+	for off := 1; off <= total; off++ {
+		idx := (newestEnd - off + total) % total
+		if cr.items[idx].ID == id {
+			return cr.items[idx], true
 		}
 	}
 	return mitm.Exchange{}, false
@@ -1134,10 +1154,12 @@ func buildRuntimeState(
 				Next:    nodeCfg.Next,
 			}
 		}
-		graphs[ob.Name] = &router.Graph{
+		g := &router.Graph{
 			Entry: ob.Graph.Entry,
 			Nodes: nodes,
 		}
+		g.Compile()
+		graphs[ob.Name] = g
 		validOutbounds[ob.Name] = struct{}{}
 	}
 
@@ -1316,21 +1338,32 @@ func resolvePort(scheme, rawPort string) uint16 {
 	return 80
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func copyWithPool(dst io.Writer, src io.Reader) int64 {
+	bp := relayBufPool.Get().(*[]byte)
+	n, _ := io.CopyBuffer(dst, src, *bp)
+	relayBufPool.Put(bp)
+	return n
+}
+
 func copyBidirectional(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) (bytesOut, bytesIn int64) {
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 
 	go func() {
 		defer wg.Done()
-		bytesOut, _ = io.Copy(upstreamConn, clientReader)
+		bytesOut = copyWithPool(upstreamConn, clientReader)
 		closeWrite(upstreamConn)
 	}()
 
-	go func() {
-		defer wg.Done()
-		bytesIn, _ = io.Copy(clientConn, upstreamConn)
-		closeWrite(clientConn)
-	}()
+	bytesIn = copyWithPool(clientConn, upstreamConn)
+	closeWrite(clientConn)
 
 	wg.Wait()
 	return bytesOut, bytesIn

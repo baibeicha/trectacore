@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -19,7 +20,20 @@ const (
 
 	processQueryLimitedInformation = 0x1000
 	errInsufficientBuffer          = 122
+
+	initialTableBufSize   = 32 * 1024
+	maxPooledTableBufSize = 512 * 1024
 )
+
+type tableBuffer struct {
+	data []byte
+}
+
+var extTablePool = sync.Pool{
+	New: func() any {
+		return &tableBuffer{data: make([]byte, initialTableBufSize)}
+	},
+}
 
 var (
 	modIPHlpAPI                  = syscall.NewLazyDLL("iphlpapi.dll")
@@ -80,143 +94,158 @@ func lookupPIDByConn(localAddr, remoteAddr netip.AddrPort, network string) (uint
 	return lookupTCP4(localAddr, remoteAddr)
 }
 
-func getExtendedTable(proc *syscall.LazyProc, af, tableClass uint32) ([]byte, bool) {
-	var size uint32
+func withExtendedTable(proc *syscall.LazyProc, af, tableClass uint32, scan func(buf []byte) (uint32, bool)) (uint32, bool) {
+	tb := extTablePool.Get().(*tableBuffer)
+	defer func() {
+		if cap(tb.data) <= maxPooledTableBufSize {
+			extTablePool.Put(tb)
+		}
+	}()
+
+	if len(tb.data) < initialTableBufSize {
+		tb.data = make([]byte, initialTableBufSize)
+	}
+	size := uint32(cap(tb.data))
+	tb.data = tb.data[:cap(tb.data)]
+
+	// Optimistically read into the pooled buffer in a single syscall; only retry
+	// when the OS table outgrew the buffer.
 	ret, _, _ := proc.Call(
-		0,
+		uintptr(unsafe.Pointer(&tb.data[0])),
 		uintptr(unsafe.Pointer(&size)),
 		0,
 		uintptr(af),
 		uintptr(tableClass),
 		0,
 	)
-	if ret != errInsufficientBuffer && ret != 0 {
-		return nil, false
+	if ret == errInsufficientBuffer {
+		if size < 4 {
+			return 0, false
+		}
+		// Add small headroom so tables growing slightly between calls don't miss twice.
+		allocSize := size + 4096
+		if allocSize < size {
+			allocSize = size
+		}
+		tb.data = make([]byte, allocSize)
+		size = allocSize
+		ret, _, _ = proc.Call(
+			uintptr(unsafe.Pointer(&tb.data[0])),
+			uintptr(unsafe.Pointer(&size)),
+			0,
+			uintptr(af),
+			uintptr(tableClass),
+			0,
+		)
 	}
-	if size < 4 {
-		return nil, false
+	if ret != 0 || size < 4 {
+		return 0, false
 	}
-	buf := make([]byte, size)
-	ret, _, _ = proc.Call(
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&size)),
-		0,
-		uintptr(af),
-		uintptr(tableClass),
-		0,
-	)
-	if ret != 0 {
-		return nil, false
+	validLen := int(size)
+	if validLen > len(tb.data) {
+		validLen = len(tb.data)
 	}
-	return buf, true
+	return scan(tb.data[:validLen])
 }
 
 func lookupTCP4(localAddr, remoteAddr netip.AddrPort) (uint32, bool) {
-	buf, ok := getExtendedTable(procGetExtendedTcpTable, afINET, tcpTableOwnerPIDAll)
-	if !ok || len(buf) < 4 {
-		return 0, false
-	}
-	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
-	rowSize := unsafe.Sizeof(mibTCPRowOwnerPID{})
-	if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
-		return 0, false
-	}
-
-	rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
-	for i := range rows {
-		row := &rows[i]
-		lAddr := ipv4FromUint32(row.LocalAddr)
-		lPort := ntohsUint32(row.LocalPort)
-		if lAddr != localAddr.Addr() || lPort != localAddr.Port() {
-			continue
+	return withExtendedTable(procGetExtendedTcpTable, afINET, tcpTableOwnerPIDAll, func(buf []byte) (uint32, bool) {
+		numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+		rowSize := unsafe.Sizeof(mibTCPRowOwnerPID{})
+		if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
+			return 0, false
 		}
-		if remoteAddr.IsValid() {
-			rAddr := ipv4FromUint32(row.RemoteAddr)
-			rPort := ntohsUint32(row.RemotePort)
-			if rAddr != remoteAddr.Addr() || rPort != remoteAddr.Port() {
+
+		rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
+		for i := range rows {
+			row := &rows[i]
+			lAddr := ipv4FromUint32(row.LocalAddr)
+			lPort := ntohsUint32(row.LocalPort)
+			if lAddr != localAddr.Addr() || lPort != localAddr.Port() {
 				continue
 			}
+			if remoteAddr.IsValid() {
+				rAddr := ipv4FromUint32(row.RemoteAddr)
+				rPort := ntohsUint32(row.RemotePort)
+				if rAddr != remoteAddr.Addr() || rPort != remoteAddr.Port() {
+					continue
+				}
+			}
+			return row.OwningPid, true
 		}
-		return row.OwningPid, true
-	}
-	return 0, false
+		return 0, false
+	})
 }
 
 func lookupTCP6(localAddr, remoteAddr netip.AddrPort) (uint32, bool) {
-	buf, ok := getExtendedTable(procGetExtendedTcpTable, afINET6, tcpTableOwnerPIDAll)
-	if !ok || len(buf) < 4 {
-		return 0, false
-	}
-	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
-	rowSize := unsafe.Sizeof(mibTCP6RowOwnerPID{})
-	if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
-		return 0, false
-	}
-
-	rows := unsafe.Slice((*mibTCP6RowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
-	for i := range rows {
-		row := &rows[i]
-		lAddr := netip.AddrFrom16(row.LocalAddr)
-		lPort := ntohsUint32(row.LocalPort)
-		if lAddr != localAddr.Addr() || lPort != localAddr.Port() {
-			continue
+	return withExtendedTable(procGetExtendedTcpTable, afINET6, tcpTableOwnerPIDAll, func(buf []byte) (uint32, bool) {
+		numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+		rowSize := unsafe.Sizeof(mibTCP6RowOwnerPID{})
+		if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
+			return 0, false
 		}
-		if remoteAddr.IsValid() {
-			rAddr := netip.AddrFrom16(row.RemoteAddr)
-			rPort := ntohsUint32(row.RemotePort)
-			if rAddr != remoteAddr.Addr() || rPort != remoteAddr.Port() {
+
+		rows := unsafe.Slice((*mibTCP6RowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
+		for i := range rows {
+			row := &rows[i]
+			lAddr := netip.AddrFrom16(row.LocalAddr)
+			lPort := ntohsUint32(row.LocalPort)
+			if lAddr != localAddr.Addr() || lPort != localAddr.Port() {
 				continue
 			}
+			if remoteAddr.IsValid() {
+				rAddr := netip.AddrFrom16(row.RemoteAddr)
+				rPort := ntohsUint32(row.RemotePort)
+				if rAddr != remoteAddr.Addr() || rPort != remoteAddr.Port() {
+					continue
+				}
+			}
+			return row.OwningPid, true
 		}
-		return row.OwningPid, true
-	}
-	return 0, false
+		return 0, false
+	})
 }
 
 func lookupUDP4(localAddr netip.AddrPort) (uint32, bool) {
-	buf, ok := getExtendedTable(procGetExtendedUdpTable, afINET, udpTableOwnerPIDAll)
-	if !ok || len(buf) < 4 {
-		return 0, false
-	}
-	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
-	rowSize := unsafe.Sizeof(mibUDPRowOwnerPID{})
-	if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
-		return 0, false
-	}
-
-	rows := unsafe.Slice((*mibUDPRowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
-	for i := range rows {
-		row := &rows[i]
-		lAddr := ipv4FromUint32(row.LocalAddr)
-		lPort := ntohsUint32(row.LocalPort)
-		if lPort == localAddr.Port() && (lAddr == localAddr.Addr() || lAddr.IsUnspecified()) {
-			return row.OwningPid, true
+	return withExtendedTable(procGetExtendedUdpTable, afINET, udpTableOwnerPIDAll, func(buf []byte) (uint32, bool) {
+		numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+		rowSize := unsafe.Sizeof(mibUDPRowOwnerPID{})
+		if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
+			return 0, false
 		}
-	}
-	return 0, false
+
+		rows := unsafe.Slice((*mibUDPRowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
+		for i := range rows {
+			row := &rows[i]
+			lAddr := ipv4FromUint32(row.LocalAddr)
+			lPort := ntohsUint32(row.LocalPort)
+			if lPort == localAddr.Port() && (lAddr == localAddr.Addr() || lAddr.IsUnspecified()) {
+				return row.OwningPid, true
+			}
+		}
+		return 0, false
+	})
 }
 
 func lookupUDP6(localAddr netip.AddrPort) (uint32, bool) {
-	buf, ok := getExtendedTable(procGetExtendedUdpTable, afINET6, udpTableOwnerPIDAll)
-	if !ok || len(buf) < 4 {
-		return 0, false
-	}
-	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
-	rowSize := unsafe.Sizeof(mibUDP6RowOwnerPID{})
-	if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
-		return 0, false
-	}
-
-	rows := unsafe.Slice((*mibUDP6RowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
-	for i := range rows {
-		row := &rows[i]
-		lAddr := netip.AddrFrom16(row.LocalAddr)
-		lPort := ntohsUint32(row.LocalPort)
-		if lPort == localAddr.Port() && (lAddr == localAddr.Addr() || lAddr.IsUnspecified()) {
-			return row.OwningPid, true
+	return withExtendedTable(procGetExtendedUdpTable, afINET6, udpTableOwnerPIDAll, func(buf []byte) (uint32, bool) {
+		numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+		rowSize := unsafe.Sizeof(mibUDP6RowOwnerPID{})
+		if uint64(len(buf)) < 4+uint64(numEntries)*uint64(rowSize) {
+			return 0, false
 		}
-	}
-	return 0, false
+
+		rows := unsafe.Slice((*mibUDP6RowOwnerPID)(unsafe.Pointer(&buf[4])), numEntries)
+		for i := range rows {
+			row := &rows[i]
+			lAddr := netip.AddrFrom16(row.LocalAddr)
+			lPort := ntohsUint32(row.LocalPort)
+			if lPort == localAddr.Port() && (lAddr == localAddr.Addr() || lAddr.IsUnspecified()) {
+				return row.OwningPid, true
+			}
+		}
+		return 0, false
+	})
 }
 
 func lookupProcessPath(pid uint32) string {
