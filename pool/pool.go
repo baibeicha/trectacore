@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ const (
 	StrategyLeastLatency   Strategy = "least-latency"
 	StrategyConsistentHash Strategy = "consistent-hash"
 	StrategyStickySession  Strategy = "sticky-session"
+	StrategySelect         Strategy = "select"
+	StrategyURLTest        Strategy = "url-test"
+	StrategyFallback       Strategy = "fallback"
 )
 
 // ErrNoMembers is returned when a pool has no configured outbound members.
@@ -46,15 +50,37 @@ type MemberSpec struct {
 // Options configures pool balancing and quarantine thresholds.
 type Options struct {
 	Strategy      Strategy
+	Selected      string
+	Tolerance     time.Duration
 	StickyTTL     time.Duration
 	Cooldown      time.Duration
 	FailThreshold int
+}
+
+// MemberHealth reports the live health and latency state of a single pool member.
+type MemberHealth struct {
+	Name             string    `json:"name"`
+	LatencyMS        int64     `json:"latency_ms"`
+	Active           bool      `json:"active"`
+	Healthy          bool      `json:"healthy"`
+	ConsecFailures   int64     `json:"consec_failures"`
+	QuarantinedUntil time.Time `json:"quarantined_until,omitempty"`
+}
+
+// PoolStatus is a thread-safe snapshot of a Pool's strategy, selection, leader, and member health.
+type PoolStatus struct {
+	Strategy string         `json:"strategy"`
+	Selected string         `json:"selected,omitempty"`
+	Leader   string         `json:"leader"`
+	Members  []MemberHealth `json:"members"`
 }
 
 type memberState struct {
 	name            string
 	dialer          transport.Dialer
 	ewmaLatencyNs   atomic.Int64
+	activeLatencyNs atomic.Int64
+	lastChecked     atomic.Int64 // UnixNano
 	consecFailures  atomic.Int64
 	quarantineUntil atomic.Int64 // UnixNano
 }
@@ -69,9 +95,13 @@ type Pool struct {
 	strategy      Strategy
 	stickyTTL     time.Duration
 	cooldown      time.Duration
+	tolerance     time.Duration
 	failThreshold int64
 	members       []*memberState
 	rr            atomic.Uint64
+
+	selectedMu sync.RWMutex
+	selected   string
 
 	stickyMu     sync.RWMutex
 	sticky       map[string]stickyEntry
@@ -103,21 +133,34 @@ func New(members []MemberSpec, opts Options) (*Pool, error) {
 	if failThresh <= 0 {
 		failThresh = 3
 	}
+	tolerance := opts.Tolerance
+	if tolerance <= 0 {
+		tolerance = 50 * time.Millisecond
+	}
 
 	states := make([]*memberState, len(members))
+	selected := ""
 	for i, m := range members {
 		states[i] = &memberState{
 			name:   m.Name,
 			dialer: m.Dialer,
 		}
+		if opts.Selected != "" && m.Name == opts.Selected {
+			selected = m.Name
+		}
+	}
+	if selected == "" && strategy == StrategySelect {
+		selected = states[0].name
 	}
 
 	return &Pool{
 		strategy:      strategy,
 		stickyTTL:     opts.StickyTTL,
 		cooldown:      opts.Cooldown,
+		tolerance:     tolerance,
 		failThreshold: failThresh,
 		members:       states,
+		selected:      selected,
 		sticky:        make(map[string]stickyEntry),
 		now:           time.Now,
 	}, nil
@@ -225,6 +268,250 @@ func (p *Pool) IsHealthy(name string) bool {
 	return false
 }
 
+// SetSelected atomically switches the chosen member if name exists in the pool.
+func (p *Pool) SetSelected(name string) bool {
+	for _, m := range p.members {
+		if m.name == name {
+			p.selectedMu.Lock()
+			p.selected = name
+			p.selectedMu.Unlock()
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) getSelected() string {
+	p.selectedMu.RLock()
+	sel := p.selected
+	p.selectedMu.RUnlock()
+	return sel
+}
+
+// UpdateLatency records an active probe result for a single member, clearing
+// quarantine on success or quarantining the member on failure.
+func (p *Pool) UpdateLatency(name string, rtt time.Duration, ok bool) {
+	now := p.now()
+	nowNano := now.UnixNano()
+	for _, m := range p.members {
+		if m.name != name {
+			continue
+		}
+		m.lastChecked.Store(nowNano)
+		if ok {
+			ns := rtt.Nanoseconds()
+			if ns <= 0 {
+				ns = 1
+			}
+			m.activeLatencyNs.Store(ns)
+			m.consecFailures.Store(0)
+			m.quarantineUntil.Store(0)
+		} else {
+			m.consecFailures.Add(1)
+			m.quarantineUntil.Store(now.Add(p.cooldown).UnixNano())
+		}
+		return
+	}
+}
+
+// UpdateBatch updates active probe results for all members at once and, for
+// StrategyURLTest, applies tolerance hysteresis before switching the leader.
+func (p *Pool) UpdateBatch(latencies map[string]time.Duration, dead map[string]bool) {
+	now := p.now()
+	nowNano := now.UnixNano()
+	for _, m := range p.members {
+		if dead[m.name] {
+			m.lastChecked.Store(nowNano)
+			m.consecFailures.Add(1)
+			m.quarantineUntil.Store(now.Add(p.cooldown).UnixNano())
+			continue
+		}
+		if rtt, hasLat := latencies[m.name]; hasLat {
+			m.lastChecked.Store(nowNano)
+			ns := rtt.Nanoseconds()
+			if ns <= 0 {
+				ns = 1
+			}
+			m.activeLatencyNs.Store(ns)
+			m.consecFailures.Store(0)
+			m.quarantineUntil.Store(0)
+		}
+	}
+
+	if p.strategy != StrategyURLTest {
+		return
+	}
+
+	var bestIdx = -1
+	var bestLat int64 = math.MaxInt64
+	for i, m := range p.members {
+		if m.quarantineUntil.Load() > nowNano {
+			continue
+		}
+		lat := effectiveLatencyNs(m)
+		if lat > 0 && lat < bestLat {
+			bestLat = lat
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return
+	}
+
+	p.selectedMu.Lock()
+	defer p.selectedMu.Unlock()
+
+	if p.selected != "" {
+		for _, m := range p.members {
+			if m.name == p.selected {
+				if m.quarantineUntil.Load() <= nowNano {
+					curLat := effectiveLatencyNs(m)
+					if curLat > 0 && bestLat+p.tolerance.Nanoseconds() >= curLat {
+						return
+					}
+				}
+				break
+			}
+		}
+	}
+	p.selected = p.members[bestIdx].name
+}
+
+// Leader returns the currently active member name for the pool's strategy.
+func (p *Pool) Leader() string {
+	if len(p.members) == 0 {
+		return ""
+	}
+	nowNano := p.now().UnixNano()
+	healthy := make([]int, 0, len(p.members))
+	earliestIdx := 0
+	earliestUntil := p.members[0].quarantineUntil.Load()
+
+	for i, m := range p.members {
+		until := m.quarantineUntil.Load()
+		if until <= nowNano {
+			healthy = append(healthy, i)
+		} else if until < earliestUntil {
+			earliestUntil = until
+			earliestIdx = i
+		}
+	}
+	if len(healthy) == 0 {
+		return p.members[earliestIdx].name
+	}
+
+	switch p.strategy {
+	case StrategySelect:
+		if idx := p.healthySelectedIdx(healthy); idx >= 0 {
+			return p.members[idx].name
+		}
+		return p.members[healthy[0]].name
+
+	case StrategyFallback:
+		return p.members[healthy[0]].name
+
+	case StrategyURLTest:
+		if idx := p.healthySelectedIdx(healthy); idx >= 0 {
+			return p.members[idx].name
+		}
+		return p.members[p.lowestActiveLatencyIdx(healthy)].name
+
+	case StrategyLeastLatency:
+		return p.members[p.lowestEWMALatencyIdx(healthy)].name
+
+	default:
+		return p.members[healthy[0]].name
+	}
+}
+
+// Status returns a thread-safe snapshot of the pool's strategy, selection,
+// active leader, and per-member health metrics.
+func (p *Pool) Status() PoolStatus {
+	nowNano := p.now().UnixNano()
+	leader := p.Leader()
+	selected := p.getSelected()
+	members := make([]MemberHealth, len(p.members))
+	for i, m := range p.members {
+		until := m.quarantineUntil.Load()
+		healthy := until <= nowNano
+		var qTime time.Time
+		if !healthy {
+			qTime = time.Unix(0, until)
+		}
+		latNs := effectiveLatencyNs(m)
+		var latMS int64
+		if latNs > 0 {
+			latMS = latNs / int64(time.Millisecond)
+			if latMS == 0 {
+				latMS = 1
+			}
+		}
+		members[i] = MemberHealth{
+			Name:             m.name,
+			LatencyMS:        latMS,
+			Active:           m.name == leader,
+			Healthy:          healthy,
+			ConsecFailures:   m.consecFailures.Load(),
+			QuarantinedUntil: qTime,
+		}
+	}
+	return PoolStatus{
+		Strategy: string(p.strategy),
+		Selected: selected,
+		Leader:   leader,
+		Members:  members,
+	}
+}
+
+func effectiveLatencyNs(m *memberState) int64 {
+	if lat := m.activeLatencyNs.Load(); lat > 0 {
+		return lat
+	}
+	return m.ewmaLatencyNs.Load()
+}
+
+func (p *Pool) healthySelectedIdx(healthy []int) int {
+	sel := p.getSelected()
+	if sel == "" {
+		return -1
+	}
+	for _, idx := range healthy {
+		if p.members[idx].name == sel {
+			return idx
+		}
+	}
+	return -1
+}
+
+func (p *Pool) lowestActiveLatencyIdx(healthy []int) int {
+	best := healthy[0]
+	bestLat := int64(math.MaxInt64)
+	if l := effectiveLatencyNs(p.members[best]); l > 0 {
+		bestLat = l
+	}
+	for _, idx := range healthy[1:] {
+		lat := effectiveLatencyNs(p.members[idx])
+		if lat > 0 && lat < bestLat {
+			best = idx
+			bestLat = lat
+		}
+	}
+	return best
+}
+
+func (p *Pool) lowestEWMALatencyIdx(healthy []int) int {
+	best := healthy[0]
+	bestLat := p.members[best].ewmaLatencyNs.Load()
+	for _, idx := range healthy[1:] {
+		lat := p.members[idx].ewmaLatencyNs.Load()
+		if lat < bestLat {
+			best = idx
+			bestLat = lat
+		}
+	}
+	return best
+}
+
 func (p *Pool) pickIndex(key string) int {
 	nowNano := p.now().UnixNano()
 	healthy := make([]int, 0, len(p.members))
@@ -247,17 +534,23 @@ func (p *Pool) pickIndex(key string) int {
 	}
 
 	switch p.strategy {
-	case StrategyLeastLatency:
-		best := healthy[0]
-		bestLat := p.members[best].ewmaLatencyNs.Load()
-		for _, idx := range healthy[1:] {
-			lat := p.members[idx].ewmaLatencyNs.Load()
-			if lat < bestLat {
-				best = idx
-				bestLat = lat
-			}
+	case StrategySelect:
+		if idx := p.healthySelectedIdx(healthy); idx >= 0 {
+			return idx
 		}
-		return best
+		return healthy[0]
+
+	case StrategyFallback:
+		return healthy[0]
+
+	case StrategyURLTest:
+		if idx := p.healthySelectedIdx(healthy); idx >= 0 {
+			return idx
+		}
+		return p.lowestActiveLatencyIdx(healthy)
+
+	case StrategyLeastLatency:
+		return p.lowestEWMALatencyIdx(healthy)
 
 	case StrategyConsistentHash:
 		return healthy[hashKey(key)%uint64(len(healthy))]

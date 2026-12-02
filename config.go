@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -15,9 +16,30 @@ import (
 	"github.com/baibeicha/trectacore/chaos"
 )
 
+const (
+	ModeRule   = "rule"
+	ModeGlobal = "global"
+	ModeDirect = "direct"
+)
+
+// NormalizeMode validates and normalizes the global routing mode.
+func NormalizeMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", ModeRule:
+		return ModeRule, nil
+	case ModeGlobal:
+		return ModeGlobal, nil
+	case ModeDirect:
+		return ModeDirect, nil
+	default:
+		return "", fmt.Errorf("trectacore: unsupported routing mode %q (expected rule|global|direct)", mode)
+	}
+}
+
 // Config defines the runtime configuration for a trectacore Engine.
 type Config struct {
 	Version         int                  `json:"version" yaml:"version"`
+	Mode            string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "rule" (default) | "global" | "direct"
 	Listeners       []ListenerConfig     `json:"listeners" yaml:"listeners"`
 	DNS             DNSConfig            `json:"dns" yaml:"dns"`
 	SSRF            SSRFConfig           `json:"ssrf" yaml:"ssrf"`
@@ -185,13 +207,28 @@ type PortRangeConfig struct {
 	Max uint16 `json:"max" yaml:"max"`
 }
 
-// PoolConfig configures load balancing and quarantine behavior for pool outbounds.
+// GroupFilterConfig dynamically selects matching outbounds into a proxy group/pool.
+type GroupFilterConfig struct {
+	SubNames     []string `json:"sub_names,omitempty" yaml:"sub_names,omitempty"`
+	IncludeRegex string   `json:"include_regex,omitempty" yaml:"include_regex,omitempty"`
+	ExcludeRegex string   `json:"exclude_regex,omitempty" yaml:"exclude_regex,omitempty"`
+	Types        []string `json:"types,omitempty" yaml:"types,omitempty"`
+}
+
+// PoolConfig configures load balancing, smart group selection, active URL-test, and quarantine behavior.
 type PoolConfig struct {
-	Strategy      string        `json:"strategy" yaml:"strategy"` // "round-robin" | "least-latency" | "consistent-hash" | "sticky-session"
-	StickyTTL     time.Duration `json:"sticky_ttl" yaml:"sticky_ttl"`
-	Cooldown      time.Duration `json:"cooldown" yaml:"cooldown"`
-	FailThreshold int           `json:"fail_threshold" yaml:"fail_threshold"`
-	Members       []string      `json:"members" yaml:"members"` // Outbound names referenced as pool members
+	Strategy      string             `json:"strategy" yaml:"strategy"` // "round-robin" | "least-latency" | "consistent-hash" | "sticky-session" | "select" | "url-test" | "fallback"
+	Selected      string             `json:"selected,omitempty" yaml:"selected,omitempty"`
+	URL           string             `json:"url,omitempty" yaml:"url,omitempty"`
+	Interval      time.Duration      `json:"interval,omitempty" yaml:"interval,omitempty"`
+	Timeout       time.Duration      `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Tolerance     int64              `json:"tolerance,omitempty" yaml:"tolerance,omitempty"` // hysteresis in ms for url-test
+	HideDead      bool               `json:"hide_dead,omitempty" yaml:"hide_dead,omitempty"`
+	StickyTTL     time.Duration      `json:"sticky_ttl" yaml:"sticky_ttl"`
+	Cooldown      time.Duration      `json:"cooldown" yaml:"cooldown"`
+	FailThreshold int                `json:"fail_threshold" yaml:"fail_threshold"`
+	Members       []string           `json:"members" yaml:"members"` // Outbound names referenced as pool members
+	Filter        *GroupFilterConfig `json:"filter,omitempty" yaml:"filter,omitempty"`
 }
 
 // RouteConfig binds a match rule to a target outbound name and optional next graph node.
@@ -257,12 +294,18 @@ var validPoolStrategies = []string{
 	"least-latency",
 	"consistent-hash",
 	"sticky-session",
+	"select",
+	"url-test",
+	"fallback",
 }
 
 // Validate checks structural and semantic correctness of the Config before applying it.
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("trectacore: nil config")
+	}
+	if _, err := NormalizeMode(c.Mode); err != nil {
+		return err
 	}
 	if c.RingBufferSize < 0 {
 		return fmt.Errorf("trectacore: ring_buffer_size must be >= 0, got %d", c.RingBufferSize)
@@ -299,8 +342,20 @@ func (c *Config) Validate() error {
 		outboundNames[name] = struct{}{}
 
 		if strings.EqualFold(ob.Type, "pool") {
-			if ob.Pool == nil || len(ob.Pool.Members) == 0 {
-				return fmt.Errorf("trectacore: pool outbound %q requires at least one member", name)
+			if ob.Pool == nil || (len(ob.Pool.Members) == 0 && ob.Pool.Filter == nil) {
+				return fmt.Errorf("trectacore: pool outbound %q requires at least one member or filter", name)
+			}
+			if ob.Pool.Filter != nil {
+				if ob.Pool.Filter.IncludeRegex != "" {
+					if _, err := regexp.Compile(ob.Pool.Filter.IncludeRegex); err != nil {
+						return fmt.Errorf("trectacore: pool %q invalid include_regex: %w", name, err)
+					}
+				}
+				if ob.Pool.Filter.ExcludeRegex != "" {
+					if _, err := regexp.Compile(ob.Pool.Filter.ExcludeRegex); err != nil {
+						return fmt.Errorf("trectacore: pool %q invalid exclude_regex: %w", name, err)
+					}
+				}
 			}
 			if !slices.Contains(validPoolStrategies, strings.ToLower(ob.Pool.Strategy)) {
 				return fmt.Errorf("trectacore: pool outbound %q has unknown strategy %q", name, ob.Pool.Strategy)

@@ -435,3 +435,95 @@ type probeFuncDialer struct {
 func (f *probeFuncDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	return f.fn(ctx, network, addr)
 }
+
+
+func TestBenchmarkGroupAndCheckLeaks(t *testing.T) {
+	var geoHits atomic.Int64
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		geoHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"query":"203.0.113.55","country":"Singapore","countryCode":"SG","isp":"TestNet"}`))
+	}))
+	defer geoSrv.Close()
+
+	reg := trectacore.DefaultRegistry()
+	reg.Register("mock-bench", func(spec transport.Spec) (transport.Dialer, error) {
+		return &probeFuncDialer{fn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch spec.Addr {
+			case "fast":
+				time.Sleep(5 * time.Millisecond)
+			case "slow":
+				time.Sleep(60 * time.Millisecond)
+			case "dead":
+				return nil, fmt.Errorf("dead node %s", spec.Name)
+			}
+			var nd net.Dialer
+			return nd.DialContext(ctx, network, addr)
+		}}, nil
+	})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.LatencyTest.URL = probeSrv.URL
+	cfg.LatencyTest.GeoURL = geoSrv.URL
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "direct"},
+		{Name: "n-slow", Type: "mock-bench", Addr: "slow"},
+		{Name: "n-fast", Type: "mock-bench", Addr: "fast"},
+		{Name: "n-dead", Type: "mock-bench", Addr: "dead"},
+		{
+			Name: "auto",
+			Type: "pool",
+			Pool: &trectacore.PoolConfig{
+				Strategy:  "url-test",
+				Tolerance: 10,
+				Members:   []string{"n-slow", "n-fast", "n-dead"},
+			},
+		},
+	}
+	cfg.DefaultOutbound = "auto"
+
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	if _, err := eng.BenchmarkGroup(context.Background(), "missing", probeSrv.URL, ""); err == nil {
+		t.Fatal("expected error for missing group")
+	}
+
+	res, err := eng.BenchmarkGroup(context.Background(), "auto", probeSrv.URL, geoSrv.URL)
+	if err != nil {
+		t.Fatalf("BenchmarkGroup: %v", err)
+	}
+	if res.Leader != "n-fast" {
+		t.Fatalf("expected leader n-fast, got %q (results=%+v)", res.Leader, res.Results)
+	}
+	if len(res.Results) != 3 || !res.Results[0].OK || res.Results[0].Outbound != "n-fast" || res.Results[2].OK {
+		t.Fatalf("expected sorted results [n-fast(OK), n-slow(OK), n-dead(!OK)], got %+v", res.Results)
+	}
+	if res.WinnerGeo == nil || res.WinnerGeo.ExitIP != "203.0.113.55" {
+		t.Fatalf("expected WinnerGeo for leader, got %+v", res.WinnerGeo)
+	}
+	if hits := geoHits.Load(); hits != 1 {
+		t.Fatalf("expected geoURL queried once only for winning leader, got %d hits", hits)
+	}
+
+	// CheckLeaks: both direct and auto (which uses n-fast) hit the same local geoSrv -> PotentialIPLeak = true.
+	leak := eng.CheckLeaks(context.Background())
+	if !leak.DirectProbe.OK || !leak.ProxyProbe.OK {
+		t.Fatalf("expected both probes OK, got %+v", leak)
+	}
+	if !leak.PotentialIPLeak {
+		t.Fatalf("expected PotentialIPLeak=true when both exit IPs match, got %+v", leak)
+	}
+	if leak.IPv6Direct || leak.IPv6Proxy {
+		t.Fatalf("expected IPv4 exit IPs, got %+v", leak)
+	}
+}

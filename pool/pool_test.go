@@ -267,3 +267,171 @@ func TestPoolStickyBoundedEviction(t *testing.T) {
 		t.Fatalf("expected sticky map size <= %d, got %d", defaultMaxStickyEntries, size)
 	}
 }
+
+
+func TestPoolSelectAndSetSelected(t *testing.T) {
+	now := time.Unix(2000, 0)
+	p, err := New([]MemberSpec{
+		{Name: "us", Dialer: stubDialer{}},
+		{Name: "jp", Dialer: stubDialer{}},
+		{Name: "sg", Dialer: stubDialer{}},
+	}, Options{
+		Strategy: StrategySelect,
+		Selected: "jp",
+		Cooldown: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p.now = func() time.Time { return now }
+
+	if got := p.Leader(); got != "jp" {
+		t.Fatalf("expected initial leader jp, got %q", got)
+	}
+	c, name, err := p.DialWithKey(context.Background(), "tcp", "example.com:443", "k")
+	if err != nil {
+		t.Fatalf("DialWithKey: %v", err)
+	}
+	_ = c.Close()
+	if name != "jp" {
+		t.Fatalf("expected dial to use jp, got %q", name)
+	}
+
+	if p.SetSelected("nonexistent") {
+		t.Fatal("expected SetSelected(nonexistent) to return false")
+	}
+	if !p.SetSelected("sg") {
+		t.Fatal("expected SetSelected(sg) to return true")
+	}
+	if got := p.Leader(); got != "sg" {
+		t.Fatalf("expected leader sg after SetSelected, got %q", got)
+	}
+
+	// Quarantine sg -> falls back to first healthy ("us").
+	p.UpdateLatency("sg", 0, false)
+	if got := p.Leader(); got != "us" {
+		t.Fatalf("expected fallback leader us when sg quarantined, got %q", got)
+	}
+	st := p.Status()
+	if st.Selected != "sg" || st.Leader != "us" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// Recover sg -> returns to selected "sg".
+	p.UpdateLatency("sg", 25*time.Millisecond, true)
+	if got := p.Leader(); got != "sg" {
+		t.Fatalf("expected leader sg after recovery, got %q", got)
+	}
+}
+
+func TestPoolURLTestToleranceAndBatch(t *testing.T) {
+	now := time.Unix(3000, 0)
+	p, err := New([]MemberSpec{
+		{Name: "n1", Dialer: stubDialer{}},
+		{Name: "n2", Dialer: stubDialer{}},
+		{Name: "n3", Dialer: stubDialer{}},
+	}, Options{
+		Strategy:  StrategyURLTest,
+		Tolerance: 50 * time.Millisecond,
+		Cooldown:  time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p.now = func() time.Time { return now }
+
+	// First batch: n2 is fastest (80ms).
+	p.UpdateBatch(map[string]time.Duration{
+		"n1": 120 * time.Millisecond,
+		"n2": 80 * time.Millisecond,
+		"n3": 200 * time.Millisecond,
+	}, nil)
+	if got := p.Leader(); got != "n2" {
+		t.Fatalf("expected leader n2, got %q", got)
+	}
+
+	// Second batch: n1 improves to 45ms, which is within 50ms tolerance of n2 (80ms): 45 + 50 >= 80 -> stay on n2.
+	p.UpdateBatch(map[string]time.Duration{
+		"n1": 45 * time.Millisecond,
+		"n2": 80 * time.Millisecond,
+		"n3": 200 * time.Millisecond,
+	}, nil)
+	if got := p.Leader(); got != "n2" {
+		t.Fatalf("expected hysteresis to keep n2, got %q", got)
+	}
+
+	// Third batch: n1 improves to 20ms (20 + 50 < 80) -> switch to n1.
+	p.UpdateBatch(map[string]time.Duration{
+		"n1": 20 * time.Millisecond,
+		"n2": 80 * time.Millisecond,
+		"n3": 200 * time.Millisecond,
+	}, nil)
+	if got := p.Leader(); got != "n1" {
+		t.Fatalf("expected switch to n1 outside tolerance, got %q", got)
+	}
+
+	// Fourth batch: n1 is dead -> switch to fastest healthy (n2).
+	p.UpdateBatch(map[string]time.Duration{
+		"n2": 80 * time.Millisecond,
+		"n3": 200 * time.Millisecond,
+	}, map[string]bool{"n1": true})
+	if got := p.Leader(); got != "n2" {
+		t.Fatalf("expected switch to n2 when n1 dead, got %q", got)
+	}
+
+	c, name, err := p.DialWithKey(context.Background(), "tcp", "example.com:443", "k")
+	if err != nil {
+		t.Fatalf("DialWithKey: %v", err)
+	}
+	_ = c.Close()
+	if name != "n2" {
+		t.Fatalf("expected dial to use n2, got %q", name)
+	}
+}
+
+func TestPoolFallbackAndStatus(t *testing.T) {
+	now := time.Unix(4000, 0)
+	p, err := New([]MemberSpec{
+		{Name: "primary", Dialer: stubDialer{}},
+		{Name: "secondary", Dialer: stubDialer{}},
+		{Name: "tertiary", Dialer: stubDialer{}},
+	}, Options{
+		Strategy: StrategyFallback,
+		Cooldown: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p.now = func() time.Time { return now }
+
+	if got := p.Leader(); got != "primary" {
+		t.Fatalf("expected primary leader, got %q", got)
+	}
+
+	// Quarantine primary -> secondary becomes leader.
+	p.UpdateLatency("primary", 0, false)
+	p.UpdateLatency("secondary", 35*time.Millisecond, true)
+	if got := p.Leader(); got != "secondary" {
+		t.Fatalf("expected secondary leader, got %q", got)
+	}
+
+	st := p.Status()
+	if st.Strategy != string(StrategyFallback) || st.Leader != "secondary" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	if len(st.Members) != 3 {
+		t.Fatalf("expected 3 members in status, got %d", len(st.Members))
+	}
+	if st.Members[0].Healthy || st.Members[0].Active || st.Members[0].ConsecFailures != 1 || st.Members[0].QuarantinedUntil.IsZero() {
+		t.Fatalf("unexpected primary member health: %+v", st.Members[0])
+	}
+	if !st.Members[1].Healthy || !st.Members[1].Active || st.Members[1].LatencyMS != 35 {
+		t.Fatalf("unexpected secondary member health: %+v", st.Members[1])
+	}
+
+	// Advance clock past cooldown -> primary recovers automatically.
+	now = now.Add(31 * time.Second)
+	if got := p.Leader(); got != "primary" {
+		t.Fatalf("expected primary to recover after cooldown, got %q", got)
+	}
+}

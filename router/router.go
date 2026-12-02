@@ -287,28 +287,52 @@ func (r *Router) Authorize(in Input) error {
 	return nil
 }
 
+// Compile pre-compiles all rules in r so Match and MatchWithDetail never
+// re-compile regexes or CIDRs per call.
+func (r *Router) Compile() {
+	if r == nil {
+		return
+	}
+	for i := range r.rules {
+		if r.rules[i].compiled == nil {
+			r.rules[i].compiled = compileRule(r.rules[i])
+		}
+	}
+}
+
 // Match returns the first matching outbound name, falling back to a Subject's
 // requested pool tag (if valid in validOutbounds) or DefaultOutbound.
 func (r *Router) Match(in Input, validOutbounds map[string]struct{}) string {
+	outbound, _, _ := r.MatchWithDetail(in, validOutbounds)
+	return outbound
+}
+
+// MatchWithDetail returns the matched outbound name, the 0-based rule index
+// (-1 if no rule matched), and the decision source ("rule", "subject_pool", or "default").
+func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (outbound string, ruleIdx int, source string) {
 	if r == nil {
-		return "direct"
+		return "direct", -1, "default"
 	}
 	ctx := prepareMatchInput(in)
 
 	for i := range r.rules {
 		rule := &r.rules[i]
-		if matchesCompiledRule(compileRule(*rule), &ctx) {
-			return rule.Outbound
+		cr := rule.compiled
+		if cr == nil {
+			cr = compileRule(*rule)
+		}
+		if matchesCompiledRule(cr, &ctx) {
+			return rule.Outbound, i, "rule"
 		}
 	}
 
 	if in.Subject.Pool != "" {
 		if _, ok := validOutbounds[in.Subject.Pool]; ok {
-			return in.Subject.Pool
+			return in.Subject.Pool, -1, "subject_pool"
 		}
 	}
 
-	return r.defaultOutbound
+	return r.defaultOutbound, -1, "default"
 }
 
 // Resolve evaluates the Graph DAG starting at g.Entry and returns the ordered

@@ -338,3 +338,46 @@ func BenchmarkGraphResolve(b *testing.B) {
 		}
 	}
 }
+
+
+func TestMatchWithDetail(t *testing.T) {
+	r := New(nil, []RuleSpec{
+		{ExactDomains: []string{"api.example.com"}, Outbound: "proxy-us"},
+		{DomainSuffix: []string{".cn"}, Outbound: "direct"},
+	}, "fallback")
+	valid := map[string]struct{}{
+		"proxy-us": {},
+		"direct":   {},
+		"fallback": {},
+		"vip-pool": {},
+	}
+
+	out, idx, src := r.MatchWithDetail(Input{Host: "api.example.com"}, valid)
+	if out != "proxy-us" || idx != 0 || src != "rule" {
+		t.Fatalf("rule 0 match: got (%q, %d, %q)", out, idx, src)
+	}
+
+	out, idx, src = r.MatchWithDetail(Input{Host: "news.cn"}, valid)
+	if out != "direct" || idx != 1 || src != "rule" {
+		t.Fatalf("rule 1 match: got (%q, %d, %q)", out, idx, src)
+	}
+
+	out, idx, src = r.MatchWithDetail(Input{
+		Host:    "other.org",
+		Subject: pipeline.Subject{Pool: "vip-pool"},
+	}, valid)
+	if out != "vip-pool" || idx != -1 || src != "subject_pool" {
+		t.Fatalf("subject_pool match: got (%q, %d, %q)", out, idx, src)
+	}
+
+	out, idx, src = r.MatchWithDetail(Input{Host: "other.org"}, valid)
+	if out != "fallback" || idx != -1 || src != "default" {
+		t.Fatalf("default match: got (%q, %d, %q)", out, idx, src)
+	}
+
+	var nilRouter *Router
+	out, idx, src = nilRouter.MatchWithDetail(Input{Host: "other.org"}, valid)
+	if out != "direct" || idx != -1 || src != "default" {
+		t.Fatalf("nil router match: got (%q, %d, %q)", out, idx, src)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,25 +115,55 @@ func WithClientSubject(subj pipeline.Subject) ClientOption {
 	}
 }
 
+// OutboundStats holds lock-free per-outbound traffic counters.
+type OutboundStats struct {
+	Requests uint64 `json:"requests"`
+	Active   int64  `json:"active"`
+	Errors   uint64 `json:"errors"`
+}
+
 // StatsSnapshot provides lock-free runtime counters from Engine.
 type StatsSnapshot struct {
-	ActiveConns     int64 `json:"active_conns"`
-	TotalRequests   int64 `json:"total_requests"`
-	BlockedRequests int64 `json:"blocked_requests"`
-	ReloadCount     int64 `json:"reload_count"`
-	RecentEvents    int   `json:"recent_events"`
+	ActiveConns     int64                    `json:"active_conns"`
+	TotalRequests   int64                    `json:"total_requests"`
+	BlockedRequests int64                    `json:"blocked_requests"`
+	ReloadCount     int64                    `json:"reload_count"`
+	RecentEvents    int                      `json:"recent_events"`
+	Outbounds       map[string]OutboundStats `json:"outbounds,omitempty"`
+}
+
+// RouteExplanation describes how Engine would authorize and route a request
+// without opening an upstream connection.
+type RouteExplanation struct {
+	Mode             string           `json:"mode"`
+	Allowed          bool             `json:"allowed"`
+	DeniedReason     string           `json:"denied_reason,omitempty"`
+	MatchedRuleIndex int              `json:"matched_rule_index"`
+	MatchedSource    string           `json:"matched_source"`
+	TargetOutbound   string           `json:"target_outbound"`
+	ResolvedLeader   string           `json:"resolved_leader,omitempty"`
+	GraphHops        []string         `json:"graph_hops,omitempty"`
+	PoolStatus       *pool.PoolStatus `json:"pool_status,omitempty"`
+}
+
+type outboundCounter struct {
+	requests atomic.Uint64
+	active   atomic.Int64
+	errors   atomic.Uint64
 }
 
 const maxDynamicHTTPClients = 256
 
 type runtimeState struct {
 	cfg             *Config
+	mode            string
 	guard           *ssrf.Guard
 	resolver        dns.Resolver
 	router          *router.Router
 	outbounds       map[string]transport.Dialer
 	rawOutbounds    map[string]transport.Dialer
 	outboundCfgs    map[string]OutboundConfig
+	pools           map[string]*pool.Pool
 	graphs          map[string]*router.Graph
 	validOutbounds  map[string]struct{}
 	httpClientsMu   sync.RWMutex
@@ -273,12 +304,14 @@ type Engine struct {
 	captures *captureRing
 	hub      *pipeline.EventHub
 
-	activeConns atomic.Int64
-	totalReqs   atomic.Int64
-	blockedReqs atomic.Int64
-	reloadCount atomic.Int64
-	reqSeq      atomic.Uint64
-	bypassIfIdx atomic.Uint32
+	activeConns   atomic.Int64
+	totalReqs     atomic.Int64
+	blockedReqs   atomic.Int64
+	reloadCount   atomic.Int64
+	reqSeq        atomic.Uint64
+	bypassIfIdx   atomic.Uint32
+	mode          atomic.Value // string (ModeRule | ModeGlobal | ModeDirect)
+	outboundStats sync.Map     // map[string]*outboundCounter
 
 	closed    atomic.Bool
 	mu        sync.Mutex
@@ -324,8 +357,126 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		e.hub.Close()
 		return nil, err
 	}
+	e.mode.Store(st.mode)
 	e.state.Store(st)
 	return e, nil
+}
+
+// Mode returns the current global routing mode ("rule", "global", or "direct").
+func (e *Engine) Mode() string {
+	if e == nil {
+		return ModeRule
+	}
+	if v := e.mode.Load(); v != nil {
+		if m, ok := v.(string); ok && m != "" {
+			return m
+		}
+	}
+	if st := e.state.Load(); st != nil && st.mode != "" {
+		return st.mode
+	}
+	return ModeRule
+}
+
+// SetMode validates and atomically switches the active routing mode at runtime.
+func (e *Engine) SetMode(mode string) error {
+	if e == nil || e.closed.Load() {
+		return ErrEngineClosed
+	}
+	norm, err := NormalizeMode(mode)
+	if err != nil {
+		return err
+	}
+	e.mode.Store(norm)
+	return nil
+}
+
+// SetGroupSelected switches the selected member of a proxy group/pool at runtime.
+func (e *Engine) SetGroupSelected(groupName, memberName string) error {
+	if e == nil || e.closed.Load() {
+		return ErrEngineClosed
+	}
+	st := e.state.Load()
+	if st == nil {
+		return ErrEngineClosed
+	}
+	p, ok := st.pools[groupName]
+	if !ok {
+		return fmt.Errorf("trectacore: group %q not found", groupName)
+	}
+	if !p.SetSelected(memberName) {
+		return fmt.Errorf("trectacore: member %q not found in group %q", memberName, groupName)
+	}
+	return nil
+}
+
+// GroupStatuses returns a thread-safe snapshot of all configured proxy groups/pools.
+func (e *Engine) GroupStatuses() map[string]pool.PoolStatus {
+	if e == nil || e.closed.Load() {
+		return nil
+	}
+	st := e.state.Load()
+	if st == nil {
+		return nil
+	}
+	out := make(map[string]pool.PoolStatus, len(st.pools))
+	for name, p := range st.pools {
+		out[name] = p.Status()
+	}
+	return out
+}
+
+// ExplainRoute evaluates authorization and routing for in without dialing.
+func (e *Engine) ExplainRoute(in router.Input) RouteExplanation {
+	mode := e.Mode()
+	exp := RouteExplanation{
+		Mode:             mode,
+		MatchedRuleIndex: -1,
+	}
+	if e == nil || e.closed.Load() {
+		exp.DeniedReason = ErrEngineClosed.Error()
+		return exp
+	}
+	st := e.state.Load()
+	if st == nil {
+		exp.DeniedReason = ErrEngineClosed.Error()
+		return exp
+	}
+	if err := st.router.Authorize(in); err != nil {
+		exp.DeniedReason = err.Error()
+		return exp
+	}
+	exp.Allowed = true
+
+	switch mode {
+	case ModeDirect:
+		exp.TargetOutbound = "direct"
+		exp.MatchedSource = "mode_direct"
+	case ModeGlobal:
+		target := st.cfg.DefaultOutbound
+		if target == "" {
+			target = "direct"
+		}
+		exp.TargetOutbound = target
+		exp.MatchedSource = "mode_global"
+	default:
+		out, idx, src := st.router.MatchWithDetail(in, st.validOutbounds)
+		exp.TargetOutbound = out
+		exp.MatchedRuleIndex = idx
+		exp.MatchedSource = src
+	}
+
+	if p, ok := st.pools[exp.TargetOutbound]; ok {
+		ps := p.Status()
+		exp.PoolStatus = &ps
+		exp.ResolvedLeader = ps.Leader
+	}
+	if g, ok := st.graphs[exp.TargetOutbound]; ok {
+		if hops, err := g.Resolve(in, st.validOutbounds); err == nil {
+			exp.GraphHops = hops
+		}
+	}
+	return exp
 }
 
 // SetVCRStore attaches or replaces the external VCR store used on future reloads.
@@ -355,6 +506,9 @@ func (e *Engine) Reload(cfg *Config) error {
 	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, e.captures.push, e.dialerControl)
 	if err != nil {
 		return err
+	}
+	if cfg.Mode != "" {
+		e.mode.Store(st.mode)
 	}
 	prev := e.state.Swap(st)
 	e.reloadCount.Add(1)
@@ -754,14 +908,41 @@ func (e *Engine) dialerControl(guard *ssrf.Guard) func(network, address string, 
 	}
 }
 
+func (e *Engine) getOutboundCounter(name string) *outboundCounter {
+	if name == "" {
+		return nil
+	}
+	if v, ok := e.outboundStats.Load(name); ok {
+		return v.(*outboundCounter)
+	}
+	c := &outboundCounter{}
+	actual, _ := e.outboundStats.LoadOrStore(name, c)
+	return actual.(*outboundCounter)
+}
+
 // Snapshot returns current atomic telemetry counters.
 func (e *Engine) Snapshot() StatsSnapshot {
+	outbounds := make(map[string]OutboundStats)
+	e.outboundStats.Range(func(k, v any) bool {
+		name := k.(string)
+		c := v.(*outboundCounter)
+		outbounds[name] = OutboundStats{
+			Requests: c.requests.Load(),
+			Active:   c.active.Load(),
+			Errors:   c.errors.Load(),
+		}
+		return true
+	})
+	if len(outbounds) == 0 {
+		outbounds = nil
+	}
 	return StatsSnapshot{
 		ActiveConns:     e.activeConns.Load(),
 		TotalRequests:   e.totalReqs.Load(),
 		BlockedRequests: e.blockedReqs.Load(),
 		ReloadCount:     e.reloadCount.Load(),
 		RecentEvents:    e.ring.Len(),
+		Outbounds:       outbounds,
 	}
 }
 
@@ -929,6 +1110,12 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	}
 
 	e.totalReqs.Add(1)
+	obCounter := e.getOutboundCounter(outboundName)
+	if obCounter != nil {
+		obCounter.requests.Add(1)
+		obCounter.active.Add(1)
+		defer obCounter.active.Add(-1)
+	}
 	ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
 	var conn net.Conn
 	usedName := outboundName
@@ -947,6 +1134,9 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	}
 
 	if err != nil {
+		if obCounter != nil {
+			obCounter.errors.Add(1)
+		}
 		ev := pipeline.TrafficEvent{
 			Request:  meta,
 			Outbound: usedName,
@@ -980,7 +1170,19 @@ func (e *Engine) resolveOutbound(in router.Input) (*runtimeState, string, transp
 		return st, "", nil, err
 	}
 
-	outboundName := st.router.Match(in, st.validOutbounds)
+	var outboundName string
+	switch e.Mode() {
+	case ModeDirect:
+		outboundName = "direct"
+	case ModeGlobal:
+		outboundName = st.cfg.DefaultOutbound
+		if outboundName == "" {
+			outboundName = "direct"
+		}
+	default:
+		outboundName, _, _ = st.router.MatchWithDetail(in, st.validOutbounds)
+	}
+
 	if outboundName == "block" {
 		return st, "block", nil, ErrOutboundBlocked
 	}
@@ -1205,6 +1407,10 @@ func buildRuntimeState(
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	mode, err := NormalizeMode(cfg.Mode)
+	if err != nil {
+		return nil, err
+	}
 
 	guard, err := ssrf.NewGuard(ssrf.Policy{
 		DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
@@ -1231,6 +1437,7 @@ func buildRuntimeState(
 	outbounds := make(map[string]transport.Dialer, len(cfg.Outbounds)+1)
 	rawOutbounds := make(map[string]transport.Dialer, len(cfg.Outbounds)+1)
 	outboundCfgByName := make(map[string]OutboundConfig, len(cfg.Outbounds))
+	pools := make(map[string]*pool.Pool)
 	graphs := make(map[string]*router.Graph)
 	validOutbounds := map[string]struct{}{
 		"block": {},
@@ -1322,8 +1529,12 @@ func buildRuntimeState(
 		if !strings.EqualFold(ob.Type, "pool") {
 			continue
 		}
-		members := make([]pool.MemberSpec, 0, len(ob.Pool.Members))
-		for _, memberName := range ob.Pool.Members {
+		memberNames, err := expandPoolMembers(ob, cfg.Outbounds)
+		if err != nil {
+			return nil, fmt.Errorf("trectacore: expand pool %q: %w", ob.Name, err)
+		}
+		members := make([]pool.MemberSpec, 0, len(memberNames))
+		for _, memberName := range memberNames {
 			d, ok := outbounds[memberName]
 			if !ok {
 				return nil, fmt.Errorf("trectacore: pool %q member %q must be a non-pool outbound", ob.Name, memberName)
@@ -1335,6 +1546,8 @@ func buildRuntimeState(
 		}
 		p, err := pool.New(members, pool.Options{
 			Strategy:      pool.Strategy(ob.Pool.Strategy),
+			Selected:      ob.Pool.Selected,
+			Tolerance:     time.Duration(ob.Pool.Tolerance) * time.Millisecond,
 			StickyTTL:     ob.Pool.StickyTTL,
 			Cooldown:      ob.Pool.Cooldown,
 			FailThreshold: ob.Pool.FailThreshold,
@@ -1342,6 +1555,7 @@ func buildRuntimeState(
 		if err != nil {
 			return nil, fmt.Errorf("trectacore: build pool %q: %w", ob.Name, err)
 		}
+		pools[ob.Name] = p
 		outbounds[ob.Name] = p
 		validOutbounds[ob.Name] = struct{}{}
 	}
@@ -1465,12 +1679,14 @@ func buildRuntimeState(
 
 	return &runtimeState{
 		cfg:            cfg,
+		mode:           mode,
 		guard:          guard,
 		resolver:       resolver,
 		router:         router.New(subjPolicies, rules, cfg.DefaultOutbound),
 		outbounds:      outbounds,
 		rawOutbounds:   rawOutbounds,
 		outboundCfgs:   outboundCfgByName,
+		pools:          pools,
 		graphs:         graphs,
 		validOutbounds: validOutbounds,
 		httpClients:    httpClients,
@@ -1891,4 +2107,101 @@ func wrapRoundTripper(st *runtimeState, base http.RoundTripper) http.RoundTrippe
 		rt = vcr.RoundTripper(st.vcrMode, st.vcrStore, rt)
 	}
 	return rt
+}
+
+
+func expandPoolMembers(ob OutboundConfig, allOutbounds []OutboundConfig) ([]string, error) {
+	if ob.Pool == nil {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(ob.Pool.Members))
+	members := make([]string, 0, len(ob.Pool.Members))
+	for _, m := range ob.Pool.Members {
+		if m == "" {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		members = append(members, m)
+	}
+
+	f := ob.Pool.Filter
+	if f == nil {
+		return members, nil
+	}
+
+	var incRe, excRe *regexp.Regexp
+	var err error
+	if f.IncludeRegex != "" {
+		incRe, err = regexp.Compile(f.IncludeRegex)
+		if err != nil {
+			return nil, fmt.Errorf("invalid include_regex: %w", err)
+		}
+	}
+	if f.ExcludeRegex != "" {
+		excRe, err = regexp.Compile(f.ExcludeRegex)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exclude_regex: %w", err)
+		}
+	}
+
+	var subPrefixes []string
+	for _, s := range f.SubNames {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			subPrefixes = append(subPrefixes, "sub:"+s+":")
+		}
+	}
+
+	var typeSet map[string]struct{}
+	if len(f.Types) > 0 {
+		typeSet = make(map[string]struct{}, len(f.Types))
+		for _, t := range f.Types {
+			if norm := strings.ToLower(strings.TrimSpace(t)); norm != "" {
+				typeSet[norm] = struct{}{}
+			}
+		}
+	}
+
+	for _, cand := range allOutbounds {
+		if cand.Name == ob.Name {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(cand.Type))
+		if typ == "pool" || typ == "graph" || typ == "block" {
+			continue
+		}
+		if len(subPrefixes) > 0 {
+			matchedSub := false
+			for _, pfx := range subPrefixes {
+				if strings.HasPrefix(cand.Name, pfx) {
+					matchedSub = true
+					break
+				}
+			}
+			if !matchedSub {
+				continue
+			}
+		}
+		if len(typeSet) > 0 {
+			if _, ok := typeSet[typ]; !ok {
+				continue
+			}
+		}
+		if incRe != nil && !incRe.MatchString(cand.Name) {
+			continue
+		}
+		if excRe != nil && excRe.MatchString(cand.Name) {
+			continue
+		}
+		if _, dup := seen[cand.Name]; dup {
+			continue
+		}
+		seen[cand.Name] = struct{}{}
+		members = append(members, cand.Name)
+	}
+
+	return members, nil
 }

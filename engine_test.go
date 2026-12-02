@@ -981,3 +981,164 @@ func TestEngineReloadAndShutdownCloserDrain(t *testing.T) {
 		t.Fatal("expected active outbound to be closed on Shutdown")
 	}
 }
+
+
+func TestEngineModeGroupFilterStatsAndExplainRoute(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	reg := trectacore.DefaultRegistry()
+	reg.Register("mock-node", func(spec transport.Spec) (transport.Dialer, error) {
+		return &probeFuncDialer{fn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if spec.Addr == "fail" {
+				return nil, errors.New("node failed")
+			}
+			var nd net.Dialer
+			return nd.DialContext(ctx, network, addr)
+		}}, nil
+	})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Subjects = []trectacore.SubjectConfig{
+		{ID: "restricted", AllowDomains: []string{"allowed.example.com"}},
+	}
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "direct"},
+		{Name: "sub:alpha:us-1", Type: "mock-node", Addr: "ok"},
+		{Name: "sub:alpha:jp-1", Type: "mock-node", Addr: "ok"},
+		{Name: "sub:alpha:bad-1", Type: "mock-node", Addr: "fail"},
+		{Name: "sub:beta:uk-1", Type: "mock-node", Addr: "ok"},
+		{
+			Name: "auto-group",
+			Type: "pool",
+			Pool: &trectacore.PoolConfig{
+				Strategy: "select",
+				Selected: "sub:alpha:jp-1",
+				Members:  []string{"sub:alpha:us-1"},
+				Filter: &trectacore.GroupFilterConfig{
+					SubNames:     []string{"alpha"},
+					ExcludeRegex: `bad`,
+					Types:        []string{"mock-node"},
+				},
+			},
+		},
+		{
+			Name: "err-node",
+			Type: "mock-node",
+			Addr: "fail",
+		},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{
+			Match:    trectacore.MatchRule{ExactDomains: []string{"fail.example.com"}},
+			Outbound: "err-node",
+		},
+		{
+			Match:    trectacore.MatchRule{DomainSuffix: []string{".example.com"}},
+			Outbound: "auto-group",
+		},
+	}
+	cfg.DefaultOutbound = "direct"
+
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	if eng.Mode() != trectacore.ModeRule {
+		t.Fatalf("expected default ModeRule, got %q", eng.Mode())
+	}
+	if err := eng.SetMode("bogus"); err == nil {
+		t.Fatal("expected SetMode(bogus) to fail")
+	}
+
+	statuses := eng.GroupStatuses()
+	gs, ok := statuses["auto-group"]
+	if !ok {
+		t.Fatalf("expected auto-group in GroupStatuses, got %+v", statuses)
+	}
+	if len(gs.Members) != 2 {
+		t.Fatalf("expected 2 deduplicated filtered members (us-1, jp-1), got %+v", gs.Members)
+	}
+	if gs.Leader != "sub:alpha:jp-1" {
+		t.Fatalf("expected leader sub:alpha:jp-1, got %q", gs.Leader)
+	}
+
+	if err := eng.SetGroupSelected("auto-group", "sub:alpha:us-1"); err != nil {
+		t.Fatalf("SetGroupSelected: %v", err)
+	}
+	if err := eng.SetGroupSelected("auto-group", "missing"); err == nil {
+		t.Fatal("expected SetGroupSelected(missing) error")
+	}
+	if err := eng.SetGroupSelected("missing-group", "sub:alpha:us-1"); err == nil {
+		t.Fatal("expected SetGroupSelected(missing-group) error")
+	}
+
+	// ExplainRoute in ModeRule
+	exp := eng.ExplainRoute(router.Input{Host: "api.example.com"})
+	if !exp.Allowed || exp.Mode != trectacore.ModeRule || exp.MatchedRuleIndex != 1 || exp.MatchedSource != "rule" {
+		t.Fatalf("unexpected rule ExplainRoute: %+v", exp)
+	}
+	if exp.TargetOutbound != "auto-group" || exp.ResolvedLeader != "sub:alpha:us-1" || exp.PoolStatus == nil {
+		t.Fatalf("unexpected pool details in ExplainRoute: %+v", exp)
+	}
+
+	// ExplainRoute denied by Subject policy even in ModeDirect
+	if err := eng.SetMode(trectacore.ModeDirect); err != nil {
+		t.Fatalf("SetMode(direct): %v", err)
+	}
+	expDenied := eng.ExplainRoute(router.Input{
+		Subject: pipeline.Subject{ID: "restricted"},
+		Host:    "blocked.example.com",
+	})
+	if expDenied.Allowed || expDenied.DeniedReason == "" {
+		t.Fatalf("expected denied ExplainRoute, got %+v", expDenied)
+	}
+
+	// ModeDirect routes to direct
+	expDirect := eng.ExplainRoute(router.Input{Host: "api.example.com"})
+	if expDirect.TargetOutbound != "direct" || expDirect.Mode != trectacore.ModeDirect {
+		t.Fatalf("expected ModeDirect -> direct, got %+v", expDirect)
+	}
+
+	// ModeGlobal routes to DefaultOutbound (even if DefaultOutbound is "block")
+	if err := eng.SetMode(trectacore.ModeGlobal); err != nil {
+		t.Fatalf("SetMode(global): %v", err)
+	}
+	expGlobal := eng.ExplainRoute(router.Input{Host: "api.example.com"})
+	if expGlobal.TargetOutbound != "direct" || expGlobal.Mode != trectacore.ModeGlobal {
+		t.Fatalf("expected ModeGlobal -> direct, got %+v", expGlobal)
+	}
+
+	// Switch back to ModeRule and verify per-outbound dial stats
+	if err := eng.SetMode(trectacore.ModeRule); err != nil {
+		t.Fatalf("SetMode(rule): %v", err)
+	}
+	d := eng.Dialer()
+	c, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("direct dial: %v", err)
+	}
+	_ = c.Close()
+
+	// Trigger an error on err-node via DialTarget (using host rule won't match IP, so test default/direct ok + error via custom rule)
+	snap := eng.Snapshot()
+	ds, ok := snap.Outbounds["direct"]
+	if !ok || ds.Requests != 1 || ds.Active != 0 || ds.Errors != 0 {
+		t.Fatalf("unexpected direct OutboundStats: %+v (all=%+v)", ds, snap.Outbounds)
+	}
+}

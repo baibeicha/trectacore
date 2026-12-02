@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ const (
 	probeUserAgent          = "trecta-probe/1.0"
 	maxProbeGeoBodyBytes    = 16 * 1024
 	defaultBenchmarkWorkers = 6
+	groupBenchmarkWorkers   = 10
 )
 
 // ProbeResult reports the outcome of an active outbound latency and optional exit Geo/IP check.
@@ -282,4 +285,190 @@ func firstNonEmptyTrimmed(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+
+// GroupBenchmarkResult reports the outcome of benchmarking all members of a proxy group/pool.
+type GroupBenchmarkResult struct {
+	Group     string        `json:"group"`
+	Strategy  string        `json:"strategy"`
+	Leader    string        `json:"leader"`
+	Results   []ProbeResult `json:"results"`
+	WinnerGeo *ProbeResult  `json:"winner_geo,omitempty"`
+	CheckedAt time.Time     `json:"checked_at"`
+}
+
+// BenchmarkGroup concurrently probes every member of groupName against testURL,
+// updates the live pool's latency/health state via UpdateBatch, sorts results
+// fastest-first, and queries geoURL once only for the winning Leader.
+func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL string) (GroupBenchmarkResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e == nil || e.closed.Load() {
+		return GroupBenchmarkResult{}, ErrEngineClosed
+	}
+	st := e.state.Load()
+	if st == nil {
+		return GroupBenchmarkResult{}, ErrEngineClosed
+	}
+	p, ok := st.pools[groupName]
+	if !ok {
+		return GroupBenchmarkResult{}, fmt.Errorf("trectacore: group %q not found", groupName)
+	}
+
+	if testURL == "" {
+		if obCfg, exists := st.outboundCfgs[groupName]; exists && obCfg.Pool != nil && obCfg.Pool.URL != "" {
+			testURL = obCfg.Pool.URL
+		}
+	}
+
+	status := p.Status()
+	results := make([]ProbeResult, len(status.Members))
+	if len(status.Members) > 0 {
+		workers := min(groupBenchmarkWorkers, len(status.Members))
+		jobs := make(chan int, len(status.Members))
+		for i := range status.Members {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					results[idx] = e.ProbeOutbound(ctx, status.Members[idx].Name, testURL, "")
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	latencies := make(map[string]time.Duration, len(results))
+	dead := make(map[string]bool)
+	for _, r := range results {
+		if r.OK {
+			latencies[r.Outbound] = time.Duration(r.LatencyMS) * time.Millisecond
+		} else {
+			dead[r.Outbound] = true
+		}
+	}
+	p.UpdateBatch(latencies, dead)
+
+	slices.SortFunc(results, func(a, b ProbeResult) int {
+		if a.OK != b.OK {
+			if a.OK {
+				return -1
+			}
+			return 1
+		}
+		if a.LatencyMS != b.LatencyMS {
+			if a.LatencyMS < b.LatencyMS {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Outbound, b.Outbound)
+	})
+
+	updated := p.Status()
+	var winnerGeo *ProbeResult
+	if geoURL != "" && updated.Leader != "" {
+		leaderOK := false
+		for _, r := range results {
+			if r.Outbound == updated.Leader && r.OK {
+				leaderOK = true
+				break
+			}
+		}
+		if leaderOK {
+			geoRes := e.ProbeOutbound(ctx, updated.Leader, testURL, geoURL)
+			winnerGeo = &geoRes
+		}
+	}
+
+	return GroupBenchmarkResult{
+		Group:     groupName,
+		Strategy:  updated.Strategy,
+		Leader:    updated.Leader,
+		Results:   results,
+		WinnerGeo: winnerGeo,
+		CheckedAt: time.Now(),
+	}, nil
+}
+
+// LeakCheckResult compares direct vs. active proxy exit IPs to detect potential IP/IPv6 leaks.
+type LeakCheckResult struct {
+	DirectProbe     ProbeResult `json:"direct_probe"`
+	ProxyProbe      ProbeResult `json:"proxy_probe"`
+	IPv6Direct      bool        `json:"ipv6_direct"`
+	IPv6Proxy       bool        `json:"ipv6_proxy"`
+	PotentialIPLeak bool        `json:"potential_ip_leak"`
+	CheckedAt       time.Time   `json:"checked_at"`
+}
+
+// CheckLeaks probes both "direct" and the active proxy outbound against the
+// configured LatencyTest URL/GeoURL and flags matching exit IPs as a potential leak.
+func (e *Engine) CheckLeaks(ctx context.Context) LeakCheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res := LeakCheckResult{
+		CheckedAt: time.Now(),
+	}
+	if e == nil || e.closed.Load() {
+		res.DirectProbe.Error = ErrEngineClosed.Error()
+		res.ProxyProbe.Error = ErrEngineClosed.Error()
+		return res
+	}
+	st := e.state.Load()
+	if st == nil {
+		res.DirectProbe.Error = ErrEngineClosed.Error()
+		res.ProxyProbe.Error = ErrEngineClosed.Error()
+		return res
+	}
+
+	testURL := st.cfg.LatencyTest.URL
+	geoURL := st.cfg.LatencyTest.GeoURL
+	proxyName := st.cfg.DefaultOutbound
+	if proxyName == "" || proxyName == "direct" || proxyName == "block" {
+		for _, ob := range st.cfg.Outbounds {
+			if ob.Name != "direct" && ob.Name != "block" && !strings.EqualFold(ob.Type, "direct") && !strings.EqualFold(ob.Type, "block") {
+				proxyName = ob.Name
+				break
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res.DirectProbe = e.ProbeOutbound(ctx, "direct", testURL, geoURL)
+	}()
+
+	if proxyName != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res.ProxyProbe = e.ProbeOutbound(ctx, proxyName, testURL, geoURL)
+		}()
+	}
+	wg.Wait()
+
+	if ip, err := netip.ParseAddr(strings.TrimSpace(res.DirectProbe.ExitIP)); err == nil && ip.Is6() {
+		res.IPv6Direct = true
+	}
+	if ip, err := netip.ParseAddr(strings.TrimSpace(res.ProxyProbe.ExitIP)); err == nil && ip.Is6() {
+		res.IPv6Proxy = true
+	}
+	if res.DirectProbe.OK && res.ProxyProbe.OK &&
+		res.DirectProbe.ExitIP != "" &&
+		res.DirectProbe.ExitIP == res.ProxyProbe.ExitIP &&
+		proxyName != "" && proxyName != "direct" {
+		res.PotentialIPLeak = true
+	}
+	return res
 }
