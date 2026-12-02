@@ -367,34 +367,37 @@ func (m *Mixed) serveHTTP(ctx context.Context, pc *PeekConn, isH2C bool) error {
 	}
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // relayConn copies bytes bidirectionally between a and b until both directions
 // complete or ctx is cancelled.
 func relayConn(ctx context.Context, a, b net.Conn) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	go func() {
-		<-ctx.Done()
+	stopCancel := context.AfterFunc(ctx, func() {
 		_ = a.Close()
 		_ = b.Close()
-	}()
+	})
+	defer stopCancel()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	var errA, errB error
+	done := make(chan error, 1)
 	go func() {
-		defer wg.Done()
-		_, errA = io.Copy(b, a)
+		bufPtrA := relayBufPool.Get().(*[]byte)
+		_, err := io.CopyBuffer(b, a, *bufPtrA)
+		relayBufPool.Put(bufPtrA)
 		closeWrite(b)
-	}()
-	go func() {
-		defer wg.Done()
-		_, errB = io.Copy(a, b)
-		closeWrite(a)
+		done <- err
 	}()
 
-	wg.Wait()
+	bufPtrB := relayBufPool.Get().(*[]byte)
+	_, errB := io.CopyBuffer(a, b, *bufPtrB)
+	relayBufPool.Put(bufPtrB)
+	closeWrite(a)
+
+	errA := <-done
 	_ = a.Close()
 	_ = b.Close()
 

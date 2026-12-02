@@ -52,6 +52,12 @@ var (
 			return &b
 		},
 	}
+	tcpBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
 )
 
 // Backend is the outbound dialer interface used by Stack to forward intercepted
@@ -486,30 +492,30 @@ func relayBidirectional(ctx context.Context, a, b net.Conn) {
 	defer a.Close()
 	defer b.Close()
 
-	done := make(chan struct{})
-	stopWatcher := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = a.Close()
-			_ = b.Close()
-		case <-stopWatcher:
-		}
-	}()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stopCancel()
 
+	done := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(b, a)
+		defer close(done)
+		bufPtr := tcpBufPool.Get().(*[]byte)
+		defer tcpBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(b, a, *bufPtr)
 		if tc, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
-		close(done)
 	}()
-	_, _ = io.Copy(a, b)
+
+	bufPtr := tcpBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(a, b, *bufPtr)
+	tcpBufPool.Put(bufPtr)
 	if tc, ok := a.(interface{ CloseWrite() error }); ok {
 		_ = tc.CloseWrite()
 	}
 	<-done
-	close(stopWatcher)
 }
 
 type udpDomainAddr string

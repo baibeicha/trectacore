@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -16,22 +17,42 @@ import (
 
 // Config defines the runtime configuration for a trectacore Engine.
 type Config struct {
-	Version         int              `json:"version" yaml:"version"`
-	Listeners       []ListenerConfig `json:"listeners" yaml:"listeners"`
-	DNS             DNSConfig        `json:"dns" yaml:"dns"`
-	SSRF            SSRFConfig       `json:"ssrf" yaml:"ssrf"`
-	Chaos           chaos.Policy     `json:"chaos" yaml:"chaos"`
-	VCR             VCRConfig        `json:"vcr" yaml:"vcr"`
-	MITM            MITMConfig       `json:"mitm" yaml:"mitm"`
-	TUN             TUNConfig        `json:"tun" yaml:"tun"`
-	SysProxy        SysProxyConfig   `json:"sysproxy" yaml:"sysproxy"`
-	Subjects        []SubjectConfig  `json:"subjects" yaml:"subjects"`
-	Outbounds       []OutboundConfig `json:"outbounds" yaml:"outbounds"`
-	Routes          []RouteConfig    `json:"routes" yaml:"routes"`
-	DefaultOutbound string           `json:"default_outbound" yaml:"default_outbound"`
-	RingBufferSize  int              `json:"ring_buffer_size" yaml:"ring_buffer_size"`
-	DialTimeout     time.Duration    `json:"dial_timeout" yaml:"dial_timeout"`
-	IdleTimeout     time.Duration    `json:"idle_timeout" yaml:"idle_timeout"`
+	Version         int                  `json:"version" yaml:"version"`
+	Listeners       []ListenerConfig     `json:"listeners" yaml:"listeners"`
+	DNS             DNSConfig            `json:"dns" yaml:"dns"`
+	SSRF            SSRFConfig           `json:"ssrf" yaml:"ssrf"`
+	Chaos           chaos.Policy         `json:"chaos" yaml:"chaos"`
+	VCR             VCRConfig            `json:"vcr" yaml:"vcr"`
+	MITM            MITMConfig           `json:"mitm" yaml:"mitm"`
+	TUN             TUNConfig            `json:"tun" yaml:"tun"`
+	SysProxy        SysProxyConfig       `json:"sysproxy" yaml:"sysproxy"`
+	Subjects        []SubjectConfig      `json:"subjects" yaml:"subjects"`
+	Outbounds       []OutboundConfig     `json:"outbounds" yaml:"outbounds"`
+	Routes          []RouteConfig        `json:"routes" yaml:"routes"`
+	DefaultOutbound string               `json:"default_outbound" yaml:"default_outbound"`
+	RingBufferSize  int                  `json:"ring_buffer_size" yaml:"ring_buffer_size"`
+	DialTimeout     time.Duration        `json:"dial_timeout" yaml:"dial_timeout"`
+	IdleTimeout     time.Duration        `json:"idle_timeout" yaml:"idle_timeout"`
+	LatencyTest     LatencyConfig        `json:"latency_test,omitempty" yaml:"latency_test,omitempty"`
+	Subscriptions   []SubscriptionConfig `json:"subscriptions,omitempty" yaml:"subscriptions,omitempty"`
+}
+
+// LatencyConfig configures active outbound latency and exit Geo/IP probing.
+type LatencyConfig struct {
+	URL      string        `json:"url,omitempty" yaml:"url,omitempty"`
+	GeoURL   string        `json:"geo_url,omitempty" yaml:"geo_url,omitempty"`
+	Interval time.Duration `json:"interval,omitempty" yaml:"interval,omitempty"`
+	Timeout  time.Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+}
+
+// SubscriptionConfig configures a remote proxy subscription feed.
+type SubscriptionConfig struct {
+	Name               string        `json:"name" yaml:"name"`
+	URL                string        `json:"url" yaml:"url"`
+	Enabled            bool          `json:"enabled" yaml:"enabled"`
+	UpdateInterval     time.Duration `json:"update_interval,omitempty" yaml:"update_interval,omitempty"`
+	TagPrefix          string        `json:"tag_prefix,omitempty" yaml:"tag_prefix,omitempty"`
+	InsecureSkipVerify bool          `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
 }
 
 // VCRConfig configures HTTP recording and offline replay.
@@ -221,6 +242,12 @@ func DefaultConfig() *Config {
 		RingBufferSize:  1000,
 		DialTimeout:     10 * time.Second,
 		IdleTimeout:     90 * time.Second,
+		LatencyTest: LatencyConfig{
+			URL:      "https://www.gstatic.com/generate_204",
+			GeoURL:   "http://ip-api.com/json/?fields=status,country,countryCode,query,isp",
+			Interval: 30 * time.Second,
+			Timeout:  5 * time.Second,
+		},
 	}
 }
 
@@ -239,6 +266,12 @@ func (c *Config) Validate() error {
 	}
 	if c.RingBufferSize < 0 {
 		return fmt.Errorf("trectacore: ring_buffer_size must be >= 0, got %d", c.RingBufferSize)
+	}
+	if c.LatencyTest.Interval < 0 {
+		return fmt.Errorf("trectacore: latency_test.interval must be >= 0, got %s", c.LatencyTest.Interval)
+	}
+	if c.LatencyTest.Timeout < 0 {
+		return fmt.Errorf("trectacore: latency_test.timeout must be >= 0, got %s", c.LatencyTest.Timeout)
 	}
 	if err := validateCIDRs("ssrf.allow_cidrs", c.SSRF.AllowCIDRs); err != nil {
 		return err
@@ -356,6 +389,45 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	subNames := make(map[string]struct{}, len(c.Subscriptions))
+	for i, sub := range c.Subscriptions {
+		name := strings.TrimSpace(sub.Name)
+		if name == "" {
+			return fmt.Errorf("trectacore: subscriptions[%d] requires a non-empty name", i)
+		}
+		if _, exists := subNames[name]; exists {
+			return fmt.Errorf("trectacore: duplicate subscription name %q", name)
+		}
+		subNames[name] = struct{}{}
+
+		if sub.UpdateInterval < 0 {
+			return fmt.Errorf("trectacore: subscription %q update_interval must be >= 0, got %s", name, sub.UpdateInterval)
+		}
+		if sub.Enabled {
+			if err := validateHTTPURL(sub.URL); err != nil {
+				return fmt.Errorf("trectacore: subscription %q has invalid url %q: %w", name, sub.URL, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("url is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("unsupported scheme %q (want http or https)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return errors.New("missing host")
+	}
 	return nil
 }
 

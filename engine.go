@@ -1167,7 +1167,9 @@ func (e *Engine) handleHTTPForward(w http.ResponseWriter, r *http.Request, subj 
 	stripHopByHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	bp := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bp)
+	_, _ = io.CopyBuffer(w, resp.Body, *bp)
 }
 
 func (e *Engine) recordBlocked(meta pipeline.RequestMeta, outbound string, err error) {
