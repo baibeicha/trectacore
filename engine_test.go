@@ -1323,3 +1323,34 @@ func TestRouteGroupsRuleProfilesAndExplainRoute(t *testing.T) {
 		}
 	})
 }
+
+func TestBuiltinDirectImplicitInOutboundsAndRouteGroups(t *testing.T) {
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "custom", Type: "block"},
+	}
+	cfg.RouteGroups = []trectacore.RouteGroupConfig{
+		{
+			Name:     "RU-Direct",
+			Enabled:  true,
+			Outbound: "direct",
+			Routes: []trectacore.RouteConfig{
+				{Match: trectacore.MatchRule{DomainSuffix: []string{".ru"}}},
+			},
+		},
+	}
+	cfg.DefaultOutbound = "custom"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected implicit builtin direct to validate, got: %v", err)
+	}
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("trectacore.New failed: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	exp := eng.ExplainRoute(router.Input{Host: "example.ru"})
+	if exp.TargetOutbound != "direct" || exp.MatchedRuleGroup != "RU-Direct" {
+		t.Fatalf("expected direct via RU-Direct, got %+v", exp)
+	}
+}

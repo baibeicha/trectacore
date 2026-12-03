@@ -1493,7 +1493,8 @@ func buildRuntimeState(
 	pools := make(map[string]*pool.Pool)
 	graphs := make(map[string]*router.Graph)
 	validOutbounds := map[string]struct{}{
-		"block": {},
+		"block":  {},
+		"direct": {},
 	}
 	var closers []io.Closer
 
@@ -1513,6 +1514,22 @@ func buildRuntimeState(
 		}
 		outbounds[ob.Name] = wrapDialerWithChaos(chaosMW, d)
 		validOutbounds[ob.Name] = struct{}{}
+	}
+
+	// Ensure built-in "direct" outbound always exists unless explicitly overridden.
+	if _, hasDirect := outbounds["direct"]; !hasDirect {
+		directCfg := OutboundConfig{Name: "direct", Type: "direct"}
+		d, err := reg.Build(OutboundSpec(directCfg, cfg.DialTimeout, guard, dialControl, bypassCtrl, resolver))
+		if err != nil {
+			return nil, err
+		}
+		rawOutbounds["direct"] = d
+		if c, ok := d.(io.Closer); ok {
+			closers = append(closers, c)
+		}
+		outboundCfgByName["direct"] = directCfg
+		outbounds["direct"] = wrapDialerWithChaos(chaosMW, d)
+		validOutbounds["direct"] = struct{}{}
 	}
 
 	// Build chain outbounds over concrete hops.
@@ -1627,29 +1644,6 @@ func buildRuntimeState(
 		g.Compile()
 		graphs[ob.Name] = g
 		validOutbounds[ob.Name] = struct{}{}
-	}
-
-	// Ensure default "direct" exists when config omits explicit outbounds.
-	if len(outbounds) == 0 && len(graphs) == 0 {
-		d, err := reg.Build(transport.Spec{
-			Name:          "direct",
-			Type:          "direct",
-			Timeout:       cfg.DialTimeout,
-			Guard:         guard,
-			Control:       dialControl,
-			PacketControl: bypassCtrl,
-			Resolver:      resolver,
-		})
-		if err != nil {
-			return nil, err
-		}
-		rawOutbounds["direct"] = d
-		if c, ok := d.(io.Closer); ok {
-			closers = append(closers, c)
-		}
-		outboundCfgByName["direct"] = OutboundConfig{Name: "direct", Type: "direct"}
-		outbounds["direct"] = wrapDialerWithChaos(chaosMW, d)
-		validOutbounds["direct"] = struct{}{}
 	}
 
 	subjPolicies := make([]router.SubjectPolicy, len(cfg.Subjects))

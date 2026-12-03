@@ -428,17 +428,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("trectacore: unsupported vcr.mode %q", c.VCR.Mode)
 	}
 
+	seenOutbounds := make(map[string]struct{}, len(c.Outbounds))
 	outboundNames := map[string]struct{}{
-		"block": {},
+		"block":  {},
+		"direct": {},
 	}
 	for i, ob := range c.Outbounds {
 		name := strings.TrimSpace(ob.Name)
 		if name == "" {
 			return fmt.Errorf("trectacore: outbounds[%d] requires a non-empty name", i)
 		}
-		if _, exists := outboundNames[name]; exists {
+		if _, exists := seenOutbounds[name]; exists {
 			return fmt.Errorf("trectacore: duplicate outbound name %q", name)
 		}
+		seenOutbounds[name] = struct{}{}
 		outboundNames[name] = struct{}{}
 
 		if strings.EqualFold(ob.Type, "pool") {
