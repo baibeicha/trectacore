@@ -3,7 +3,7 @@ module github.com/baibeicha/trectacore/xtransports
 go 1.27.3
 
 require (
-	github.com/baibeicha/trectacore v0.0.0
+	github.com/baibeicha/trectacore v0.1.0-b.1
 	github.com/quic-go/quic-go v0.66.0
 	github.com/refraction-networking/utls v1.8.2
 	golang.org/x/crypto v0.59.0
@@ -25,5 +25,3 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	gvisor.dev/gvisor v0.0.0-20261201175452-c6bccc065a70 // indirect
 )
-
-replace github.com/baibeicha/trectacore => ..

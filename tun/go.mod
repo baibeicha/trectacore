@@ -3,7 +3,7 @@ module github.com/baibeicha/trectacore/tun
 go 1.27.3
 
 require (
-	github.com/baibeicha/trectacore v0.0.0
+	github.com/baibeicha/trectacore v0.1.0-b.1
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20261201175452-c6bccc065a70
@@ -16,5 +16,3 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )
-
-replace github.com/baibeicha/trectacore => ..
