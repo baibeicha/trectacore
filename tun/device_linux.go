@@ -3,7 +3,9 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -22,6 +24,11 @@ func configureDevice(ifname string, cfg Config) error {
 		return fmt.Errorf("tun: linux configureDevice requires IPv4 Addr, got %q", cfg.Addr)
 	}
 
+	iface, err := net.InterfaceByName(ifname)
+	if err != nil || iface == nil || iface.Index <= 0 {
+		return fmt.Errorf("tun: lookup interface %q: %w", ifname, err)
+	}
+
 	dnsAddr := resolveTUNServerDNSIP(prefix, cfg.DNS)
 
 	// Resolve physical default gateway BEFORE adding split-default TUN routes.
@@ -30,11 +37,11 @@ func configureDevice(ifname string, cfg Config) error {
 		return fmt.Errorf("tun: resolve default gateway for ExcludeCIDRs: %w", gwErr)
 	}
 
-	if err := runCmd("ip", "addr", "replace", prefix.String(), "dev", ifname); err != nil {
-		return fmt.Errorf("tun: assign address: %w", err)
+	if err := nlReplaceIPv4Addr(iface.Index, prefix); err != nil {
+		return fmt.Errorf("tun: assign address via netlink: %w", err)
 	}
-	if err := runCmd("ip", "link", "set", "dev", ifname, "mtu", fmt.Sprintf("%d", cfg.MTU), "up"); err != nil {
-		return fmt.Errorf("tun: bring link up: %w", err)
+	if err := nlSetLinkMTUAndState(iface.Index, cfg.MTU, true); err != nil {
+		return fmt.Errorf("tun: bring link up via netlink: %w", err)
 	}
 
 	// Best-effort disable strict reverse-path filtering on the TUN interface so
@@ -42,6 +49,16 @@ func configureDevice(ifname string, cfg Config) error {
 	_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", ifname, "rp_filter"), []byte("0\n"), 0o644)
 
 	if gwErr == nil {
+		var gwAddr netip.Addr
+		if gw != "" {
+			gwAddr, _ = netip.ParseAddr(gw)
+		}
+		devIdx := 0
+		if dev != "" {
+			if di, err := net.InterfaceByName(dev); err == nil && di != nil {
+				devIdx = di.Index
+			}
+		}
 		for _, cidr := range cfg.ExcludeCIDRs {
 			p, err := netip.ParsePrefix(cidr)
 			if err != nil {
@@ -52,25 +69,18 @@ func configureDevice(ifname string, cfg Config) error {
 			if !p.Addr().Is4() {
 				continue
 			}
-			args := []string{"route", "replace", p.String()}
-			if gw != "" {
-				args = append(args, "via", gw)
-			}
-			if dev != "" {
-				args = append(args, "dev", dev)
-			}
-			args = append(args, "metric", "5")
-			if err := runCmd("ip", args...); err != nil {
+			if err := nlRouteIPv4(true, p, gwAddr, devIdx, 5); err != nil {
 				cleanupDevice(ifname, cfg)
-				return fmt.Errorf("tun: add exclude route %s: %w", cidr, err)
+				return fmt.Errorf("tun: add exclude route %s via netlink: %w", cidr, err)
 			}
 		}
 	}
 
 	for _, splitPrefix := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		if err := runCmd("ip", "route", "replace", splitPrefix, "dev", ifname, "metric", "1"); err != nil {
+		sp := netip.MustParsePrefix(splitPrefix)
+		if err := nlRouteIPv4(true, sp, netip.Addr{}, iface.Index, 1); err != nil {
 			cleanupDevice(ifname, cfg)
-			return fmt.Errorf("tun: add route %s: %w", splitPrefix, err)
+			return fmt.Errorf("tun: add route %s via netlink: %w", splitPrefix, err)
 		}
 	}
 
@@ -84,9 +94,13 @@ func configureDevice(ifname string, cfg Config) error {
 
 func cleanupDevice(ifname string, cfg Config) {
 	cleanupLinuxDNS(ifname)
+	var ifIdx int
 	if ifname != "" {
+		if iface, err := net.InterfaceByName(ifname); err == nil && iface != nil {
+			ifIdx = iface.Index
+		}
 		for _, splitPrefix := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-			_ = runCmd("ip", "route", "del", splitPrefix, "dev", ifname)
+			_ = nlRouteIPv4(false, netip.MustParsePrefix(splitPrefix), netip.Addr{}, ifIdx, 0)
 		}
 	}
 	for _, cidr := range cfg.ExcludeCIDRs {
@@ -96,24 +110,46 @@ func cleanupDevice(ifname string, cfg Config) {
 		}
 		p = p.Masked()
 		if p.Addr().Is4() {
-			_ = runCmd("ip", "route", "del", p.String())
+			_ = nlRouteIPv4(false, p, netip.Addr{}, 0, 5)
 		}
 	}
-	if ifname != "" {
-		_ = runCmd("ip", "link", "set", "dev", ifname, "down")
+	if ifIdx > 0 {
+		_ = nlSetLinkMTUAndState(ifIdx, 0, false)
 	}
 }
 
 func defaultLinuxGateway(tunName string) (gw, dev string, err error) {
-	out, err := exec.Command("ip", "-4", "route", "show", "default").CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	skipFn := func(name string) bool {
+		if name == tunName {
+			return true
+		}
+		return isTrectaTUNOrLoopback(name)
 	}
-	gw, dev, ok := parseLinuxDefaultGateway(string(out), tunName)
-	if !ok {
-		return "", "", fmt.Errorf("no default IPv4 route found")
+	if raw, rerr := os.ReadFile("/proc/net/route"); rerr == nil {
+		if gwAddr, ifDev, ok := parseProcNetRouteDefaultGateway(string(raw), skipFn); ok {
+			gwStr := ""
+			if gwAddr.IsValid() {
+				gwStr = gwAddr.String()
+			}
+			return gwStr, ifDev, nil
+		}
 	}
-	return gw, dev, nil
+	if gwAddr, ifDev, ok, nlErr := nlDefaultIPv4Gateway(tunName); nlErr == nil && ok {
+		gwStr := ""
+		if gwAddr.IsValid() {
+			gwStr = gwAddr.String()
+		}
+		return gwStr, ifDev, nil
+	}
+	if _, lookErr := exec.LookPath("ip"); lookErr == nil {
+		out, cmdErr := exec.Command("ip", "-4", "route", "show", "default").CombinedOutput()
+		if cmdErr == nil {
+			if gwStr, ifDev, ok := parseLinuxDefaultGateway(string(out), tunName); ok {
+				return gwStr, ifDev, nil
+			}
+		}
+	}
+	return "", "", errors.New("no default IPv4 route found")
 }
 
 func linuxResolvBackupPath(ifname string) string {
@@ -146,10 +182,10 @@ func configureLinuxDNS(ifname, dnsAddr string) error {
 	healthy, symlinkTarget, content := isSystemdResolvedActive()
 	if shouldUseSystemdResolved(healthy, symlinkTarget, content) {
 		if err := runCmd("resolvectl", "dns", ifname, dnsAddr); err != nil {
-			return err
+			return decorateLinuxPermissionHint(err)
 		}
 		if err := runCmd("resolvectl", "domain", ifname, "~."); err != nil {
-			return err
+			return decorateLinuxPermissionHint(err)
 		}
 		_ = runCmd("resolvectl", "default-route", ifname, "true")
 		_ = runCmd("resolvectl", "flush-caches")
@@ -157,12 +193,19 @@ func configureLinuxDNS(ifname, dnsAddr string) error {
 	}
 
 	if err := applyResolvConfOverride(systemResolvConfPath, linuxResolvBackupPath(ifname), ifname, dnsAddr); err != nil {
-		return err
+		return decorateLinuxPermissionHint(err)
 	}
 	if _, err := exec.LookPath("resolvectl"); err == nil {
 		_ = runCmd("resolvectl", "flush-caches")
 	}
 	return nil
+}
+
+func decorateLinuxPermissionHint(err error) error {
+	if err == nil || os.Geteuid() == 0 {
+		return err
+	}
+	return fmt.Errorf("%w (run `trecta tun install` once for rootless/sudo TUN setup)", err)
 }
 
 func cleanupLinuxDNS(ifname string) {
