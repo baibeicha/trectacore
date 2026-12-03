@@ -48,10 +48,13 @@ type Config struct {
 	MITM            MITMConfig           `json:"mitm" yaml:"mitm"`
 	TUN             TUNConfig            `json:"tun" yaml:"tun"`
 	SysProxy        SysProxyConfig       `json:"sysproxy" yaml:"sysproxy"`
-	Subjects        []SubjectConfig      `json:"subjects" yaml:"subjects"`
-	Outbounds       []OutboundConfig     `json:"outbounds" yaml:"outbounds"`
-	Routes          []RouteConfig        `json:"routes" yaml:"routes"`
-	DefaultOutbound string               `json:"default_outbound" yaml:"default_outbound"`
+	Subjects          []SubjectConfig      `json:"subjects" yaml:"subjects"`
+	Outbounds         []OutboundConfig     `json:"outbounds" yaml:"outbounds"`
+	Routes            []RouteConfig        `json:"routes" yaml:"routes"`
+	RouteGroups       []RouteGroupConfig   `json:"route_groups,omitempty" yaml:"route_groups,omitempty"`
+	RuleProfiles      []RuleProfileConfig  `json:"rule_profiles,omitempty" yaml:"rule_profiles,omitempty"`
+	ActiveRuleProfile string               `json:"active_rule_profile,omitempty" yaml:"active_rule_profile,omitempty"`
+	DefaultOutbound   string               `json:"default_outbound" yaml:"default_outbound"`
 	RingBufferSize  int                  `json:"ring_buffer_size" yaml:"ring_buffer_size"`
 	DialTimeout     time.Duration        `json:"dial_timeout" yaml:"dial_timeout"`
 	IdleTimeout     time.Duration        `json:"idle_timeout" yaml:"idle_timeout"`
@@ -238,6 +241,103 @@ type RouteConfig struct {
 	Next     string    `json:"next,omitempty" yaml:"next,omitempty"`
 }
 
+// RouteGroupConfig defines a named, toggleable pack of routing rules sharing a default outbound.
+type RouteGroupConfig struct {
+	Name        string        `json:"name" yaml:"name"`
+	Description string        `json:"description,omitempty" yaml:"description,omitempty"`
+	Enabled     bool          `json:"enabled" yaml:"enabled"`
+	Outbound    string        `json:"outbound" yaml:"outbound"`
+	Locked      bool          `json:"locked,omitempty" yaml:"locked,omitempty"`
+	Routes      []RouteConfig `json:"routes" yaml:"routes"`
+}
+
+// RuleProfileConfig defines a switchable routing profile preset.
+type RuleProfileConfig struct {
+	Name            string            `json:"name" yaml:"name"`
+	Description     string            `json:"description,omitempty" yaml:"description,omitempty"`
+	EnabledGroups   []string          `json:"enabled_groups,omitempty" yaml:"enabled_groups,omitempty"`
+	GroupOutbounds  map[string]string `json:"group_outbounds,omitempty" yaml:"group_outbounds,omitempty"`
+	DefaultOutbound string            `json:"default_outbound,omitempty" yaml:"default_outbound,omitempty"`
+	Mode            string            `json:"mode,omitempty" yaml:"mode,omitempty"`
+}
+
+// EffectiveRoutes returns the flattened routing table in evaluation order
+// (explicit Routes first with group "", followed by enabled RouteGroups in
+// order where empty rule outbounds inherit the group's Outbound), alongside a
+// parallel slice of source group names for each rule.
+func (c *Config) EffectiveRoutes() ([]RouteConfig, []string) {
+	if c == nil {
+		return nil, nil
+	}
+	total := len(c.Routes)
+	for _, g := range c.RouteGroups {
+		if g.Enabled {
+			total += len(g.Routes)
+		}
+	}
+	routes := make([]RouteConfig, 0, total)
+	groups := make([]string, 0, total)
+
+	for _, r := range c.Routes {
+		routes = append(routes, r)
+		groups = append(groups, "")
+	}
+	for _, g := range c.RouteGroups {
+		if !g.Enabled {
+			continue
+		}
+		for _, r := range g.Routes {
+			if strings.TrimSpace(r.Outbound) == "" {
+				r.Outbound = g.Outbound
+			}
+			routes = append(routes, r)
+			groups = append(groups, g.Name)
+		}
+	}
+	return routes, groups
+}
+
+// ApplyRuleProfile applies a named RuleProfileConfig to c, updating Mode,
+// DefaultOutbound, RouteGroups enablement and outbounds, and ActiveRuleProfile.
+func (c *Config) ApplyRuleProfile(profileName string) error {
+	if c == nil {
+		return errors.New("trectacore: nil config")
+	}
+	var found *RuleProfileConfig
+	for i := range c.RuleProfiles {
+		if c.RuleProfiles[i].Name == profileName {
+			found = &c.RuleProfiles[i]
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("trectacore: unknown rule profile %q", profileName)
+	}
+	if found.Mode != "" {
+		norm, err := NormalizeMode(found.Mode)
+		if err != nil {
+			return err
+		}
+		c.Mode = norm
+	}
+	if found.DefaultOutbound != "" {
+		c.DefaultOutbound = found.DefaultOutbound
+	}
+	enabledSet := make(map[string]bool, len(found.EnabledGroups))
+	for _, gName := range found.EnabledGroups {
+		enabledSet[gName] = true
+	}
+	for i := range c.RouteGroups {
+		gName := c.RouteGroups[i].Name
+		c.RouteGroups[i].Enabled = enabledSet[gName]
+		if ob, ok := found.GroupOutbounds[gName]; ok && ob != "" {
+			c.RouteGroups[i].Outbound = ob
+		}
+	}
+	c.ActiveRuleProfile = profileName
+	return nil
+}
+
 // MatchRule describes matching predicates for routing decisions.
 type MatchRule struct {
 	Subjects       []string          `json:"subjects,omitempty" yaml:"subjects,omitempty"`
@@ -374,6 +474,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	poolMembers := make(map[string][]string)
 	for i, ob := range c.Outbounds {
 		if ob.Pool != nil {
 			for _, member := range ob.Pool.Members {
@@ -383,6 +484,9 @@ func (c *Config) Validate() error {
 				if _, ok := outboundNames[member]; !ok {
 					return fmt.Errorf("trectacore: outbounds[%d] pool %q references unknown member %q", i, ob.Name, member)
 				}
+			}
+			if strings.EqualFold(ob.Type, "pool") {
+				poolMembers[ob.Name] = ob.Pool.Members
 			}
 		}
 		for _, hop := range ob.Chain {
@@ -421,6 +525,10 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := validatePoolCycles(poolMembers); err != nil {
+		return err
+	}
+
 	if c.DefaultOutbound != "" {
 		if _, ok := outboundNames[c.DefaultOutbound]; !ok {
 			return fmt.Errorf("trectacore: default_outbound %q does not exist", c.DefaultOutbound)
@@ -430,6 +538,75 @@ func (c *Config) Validate() error {
 	for i, r := range c.Routes {
 		if _, ok := outboundNames[r.Outbound]; !ok {
 			return fmt.Errorf("trectacore: routes[%d] references unknown outbound %q", i, r.Outbound)
+		}
+	}
+
+	groupNames := make(map[string]struct{}, len(c.RouteGroups))
+	for i, g := range c.RouteGroups {
+		name := strings.TrimSpace(g.Name)
+		if name == "" {
+			return fmt.Errorf("trectacore: route_groups[%d] requires a non-empty name", i)
+		}
+		if _, exists := groupNames[name]; exists {
+			return fmt.Errorf("trectacore: duplicate route_group name %q", name)
+		}
+		groupNames[name] = struct{}{}
+
+		if g.Outbound != "" {
+			if _, ok := outboundNames[g.Outbound]; !ok {
+				return fmt.Errorf("trectacore: route_group %q references unknown outbound %q", name, g.Outbound)
+			}
+		}
+		for j, r := range g.Routes {
+			out := r.Outbound
+			if out == "" {
+				out = g.Outbound
+			}
+			if _, ok := outboundNames[out]; !ok {
+				return fmt.Errorf("trectacore: route_group %q routes[%d] resolves to unknown outbound %q", name, j, out)
+			}
+		}
+	}
+
+	profileNames := make(map[string]struct{}, len(c.RuleProfiles))
+	for i, p := range c.RuleProfiles {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			return fmt.Errorf("trectacore: rule_profiles[%d] requires a non-empty name", i)
+		}
+		if _, exists := profileNames[name]; exists {
+			return fmt.Errorf("trectacore: duplicate rule_profile name %q", name)
+		}
+		profileNames[name] = struct{}{}
+
+		if p.Mode != "" {
+			if _, err := NormalizeMode(p.Mode); err != nil {
+				return fmt.Errorf("trectacore: rule_profile %q: %w", name, err)
+			}
+		}
+		if p.DefaultOutbound != "" {
+			if _, ok := outboundNames[p.DefaultOutbound]; !ok {
+				return fmt.Errorf("trectacore: rule_profile %q default_outbound %q does not exist", name, p.DefaultOutbound)
+			}
+		}
+		for _, gName := range p.EnabledGroups {
+			if _, ok := groupNames[gName]; !ok {
+				return fmt.Errorf("trectacore: rule_profile %q references unknown enabled_group %q", name, gName)
+			}
+		}
+		for gName, obName := range p.GroupOutbounds {
+			if _, ok := groupNames[gName]; !ok {
+				return fmt.Errorf("trectacore: rule_profile %q group_outbounds references unknown group %q", name, gName)
+			}
+			if _, ok := outboundNames[obName]; !ok {
+				return fmt.Errorf("trectacore: rule_profile %q group_outbounds[%q] references unknown outbound %q", name, gName, obName)
+			}
+		}
+	}
+
+	if c.ActiveRuleProfile != "" {
+		if _, ok := profileNames[c.ActiveRuleProfile]; !ok {
+			return fmt.Errorf("trectacore: active_rule_profile %q does not exist", c.ActiveRuleProfile)
 		}
 	}
 
@@ -490,6 +667,45 @@ func validateCIDRs(field string, raw []string) error {
 	for _, s := range raw {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
 			return fmt.Errorf("trectacore: invalid CIDR %q in %s: %w", s, field, err)
+		}
+	}
+	return nil
+}
+
+func validatePoolCycles(poolMembers map[string][]string) error {
+	if len(poolMembers) == 0 {
+		return nil
+	}
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	color := make(map[string]int, len(poolMembers))
+	var visit func(name string) error
+	visit = func(name string) error {
+		color[name] = visiting
+		for _, member := range poolMembers[name] {
+			if _, isPool := poolMembers[member]; !isPool {
+				continue
+			}
+			switch color[member] {
+			case visiting:
+				return fmt.Errorf("trectacore: pool dependency cycle involving %q and %q", name, member)
+			case unvisited:
+				if err := visit(member); err != nil {
+					return err
+				}
+			}
+		}
+		color[name] = visited
+		return nil
+	}
+	for name := range poolMembers {
+		if color[name] == unvisited {
+			if err := visit(name); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

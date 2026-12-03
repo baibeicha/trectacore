@@ -139,6 +139,7 @@ type RouteExplanation struct {
 	Allowed          bool             `json:"allowed"`
 	DeniedReason     string           `json:"denied_reason,omitempty"`
 	MatchedRuleIndex int              `json:"matched_rule_index"`
+	MatchedRuleGroup string           `json:"matched_rule_group,omitempty"`
 	MatchedSource    string           `json:"matched_source"`
 	TargetOutbound   string           `json:"target_outbound"`
 	ResolvedLeader   string           `json:"resolved_leader,omitempty"`
@@ -160,6 +161,7 @@ type runtimeState struct {
 	guard           *ssrf.Guard
 	resolver        dns.Resolver
 	router          *router.Router
+	ruleGroups      []string
 	outbounds       map[string]transport.Dialer
 	rawOutbounds    map[string]transport.Dialer
 	outboundCfgs    map[string]OutboundConfig
@@ -463,6 +465,9 @@ func (e *Engine) ExplainRoute(in router.Input) RouteExplanation {
 		out, idx, src := st.router.MatchWithDetail(in, st.validOutbounds)
 		exp.TargetOutbound = out
 		exp.MatchedRuleIndex = idx
+		if idx >= 0 && idx < len(st.ruleGroups) {
+			exp.MatchedRuleGroup = st.ruleGroups[idx]
+		}
 		exp.MatchedSource = src
 	}
 
@@ -1396,6 +1401,54 @@ func (e *Engine) nextID() string {
 	return strconv.FormatUint(e.reqSeq.Add(1), 10)
 }
 
+// OutboundSpec converts an OutboundConfig and runtime dependencies into a transport.Spec.
+func OutboundSpec(
+	ob OutboundConfig,
+	timeout time.Duration,
+	guard *ssrf.Guard,
+	dialControl, packetControl func(string, string, syscall.RawConn) error,
+	resolver dns.Resolver,
+) transport.Spec {
+	return transport.Spec{
+		Name:               ob.Name,
+		Type:               ob.Type,
+		Addr:               ob.Addr,
+		LocalAddr:          ob.LocalAddr,
+		Username:           ob.Username,
+		Password:           ob.Password,
+		Bearer:             ob.Bearer,
+		TLS:                ob.TLS,
+		ServerName:         ob.ServerName,
+		InsecureSkipVerify: ob.InsecureSkipVerify,
+		Timeout:            timeout,
+		Guard:              guard,
+		Control:            dialControl,
+		PacketControl:      packetControl,
+		Resolver:           resolver,
+		Transport:          ob.Transport,
+		Path:               ob.Path,
+		HostHeader:         ob.HostHeader,
+		Headers:            ob.Headers,
+		ALPN:               ob.ALPN,
+		Fingerprint:        ob.Fingerprint,
+		Method:             ob.Method,
+		UUID:               ob.UUID,
+		Flow:               ob.Flow,
+		PublicKey:          ob.PublicKey,
+		PrivateKey:         ob.PrivateKey,
+		Passphrase:         ob.Passphrase,
+		PreSharedKey:       ob.PreSharedKey,
+		ShortID:            ob.ShortID,
+		KnownHosts:         ob.KnownHosts,
+		Endpoint:           ob.Endpoint,
+		LocalIPs:           ob.LocalIPs,
+		DNSServers:         ob.DNSServers,
+		MTU:                ob.MTU,
+		KeepAlive:          ob.KeepAlive,
+		Options:            ob.Options,
+	}
+}
+
 func buildRuntimeState(
 	cfg *Config,
 	reg *transport.Registry,
@@ -1450,44 +1503,7 @@ func buildRuntimeState(
 		if strings.EqualFold(ob.Type, "pool") || strings.EqualFold(ob.Type, "chain") || strings.EqualFold(ob.Type, "graph") {
 			continue
 		}
-		d, err := reg.Build(transport.Spec{
-			Name:               ob.Name,
-			Type:               ob.Type,
-			Addr:               ob.Addr,
-			LocalAddr:          ob.LocalAddr,
-			Username:           ob.Username,
-			Password:           ob.Password,
-			Bearer:             ob.Bearer,
-			TLS:                ob.TLS,
-			ServerName:         ob.ServerName,
-			InsecureSkipVerify: ob.InsecureSkipVerify,
-			Timeout:            cfg.DialTimeout,
-			Guard:              guard,
-			Control:            dialControl,
-			PacketControl:      bypassCtrl,
-			Resolver:           resolver,
-			Transport:          ob.Transport,
-			Path:               ob.Path,
-			HostHeader:         ob.HostHeader,
-			Headers:            ob.Headers,
-			ALPN:               ob.ALPN,
-			Fingerprint:        ob.Fingerprint,
-			Method:             ob.Method,
-			UUID:               ob.UUID,
-			Flow:               ob.Flow,
-			PublicKey:          ob.PublicKey,
-			PrivateKey:         ob.PrivateKey,
-			Passphrase:         ob.Passphrase,
-			PreSharedKey:       ob.PreSharedKey,
-			ShortID:            ob.ShortID,
-			KnownHosts:         ob.KnownHosts,
-			Endpoint:           ob.Endpoint,
-			LocalIPs:           ob.LocalIPs,
-			DNSServers:         ob.DNSServers,
-			MTU:                ob.MTU,
-			KeepAlive:          ob.KeepAlive,
-			Options:            ob.Options,
-		})
+		d, err := reg.Build(OutboundSpec(ob, cfg.DialTimeout, guard, dialControl, bypassCtrl, resolver))
 		if err != nil {
 			return nil, fmt.Errorf("trectacore: build outbound %q: %w", ob.Name, err)
 		}
@@ -1525,39 +1541,66 @@ func buildRuntimeState(
 		validOutbounds[ob.Name] = struct{}{}
 	}
 
+	// Build pool outbounds in topological order so nested pools (e.g. select -> url-test)
+	// resolve regardless of slice order.
+	var pendingPools []OutboundConfig
 	for _, ob := range cfg.Outbounds {
-		if !strings.EqualFold(ob.Type, "pool") {
-			continue
+		if strings.EqualFold(ob.Type, "pool") {
+			pendingPools = append(pendingPools, ob)
 		}
-		memberNames, err := expandPoolMembers(ob, cfg.Outbounds)
-		if err != nil {
-			return nil, fmt.Errorf("trectacore: expand pool %q: %w", ob.Name, err)
-		}
-		members := make([]pool.MemberSpec, 0, len(memberNames))
-		for _, memberName := range memberNames {
-			d, ok := outbounds[memberName]
-			if !ok {
-				return nil, fmt.Errorf("trectacore: pool %q member %q must be a non-pool outbound", ob.Name, memberName)
+	}
+	for len(pendingPools) > 0 {
+		var nextPending []OutboundConfig
+		progressed := false
+		for _, ob := range pendingPools {
+			memberNames, err := expandPoolMembers(ob, cfg.Outbounds)
+			if err != nil {
+				return nil, fmt.Errorf("trectacore: expand pool %q: %w", ob.Name, err)
 			}
-			members = append(members, pool.MemberSpec{
-				Name:   memberName,
-				Dialer: d,
+			members := make([]pool.MemberSpec, 0, len(memberNames))
+			deferred := false
+			for _, memberName := range memberNames {
+				d, ok := outbounds[memberName]
+				if !ok {
+					if mCfg, exists := outboundCfgByName[memberName]; exists && strings.EqualFold(mCfg.Type, "pool") {
+						deferred = true
+						break
+					}
+					return nil, fmt.Errorf("trectacore: pool %q member %q must be a non-pool outbound", ob.Name, memberName)
+				}
+				members = append(members, pool.MemberSpec{
+					Name:   memberName,
+					Dialer: d,
+				})
+			}
+			if deferred {
+				nextPending = append(nextPending, ob)
+				continue
+			}
+			p, err := pool.New(members, pool.Options{
+				Strategy:      pool.Strategy(ob.Pool.Strategy),
+				Selected:      ob.Pool.Selected,
+				Tolerance:     time.Duration(ob.Pool.Tolerance) * time.Millisecond,
+				StickyTTL:     ob.Pool.StickyTTL,
+				Cooldown:      ob.Pool.Cooldown,
+				FailThreshold: ob.Pool.FailThreshold,
 			})
+			if err != nil {
+				return nil, fmt.Errorf("trectacore: build pool %q: %w", ob.Name, err)
+			}
+			pools[ob.Name] = p
+			outbounds[ob.Name] = p
+			validOutbounds[ob.Name] = struct{}{}
+			progressed = true
 		}
-		p, err := pool.New(members, pool.Options{
-			Strategy:      pool.Strategy(ob.Pool.Strategy),
-			Selected:      ob.Pool.Selected,
-			Tolerance:     time.Duration(ob.Pool.Tolerance) * time.Millisecond,
-			StickyTTL:     ob.Pool.StickyTTL,
-			Cooldown:      ob.Pool.Cooldown,
-			FailThreshold: ob.Pool.FailThreshold,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("trectacore: build pool %q: %w", ob.Name, err)
+		if !progressed {
+			stuck := make([]string, 0, len(pendingPools))
+			for _, ob := range pendingPools {
+				stuck = append(stuck, ob.Name)
+			}
+			return nil, fmt.Errorf("trectacore: pool dependency cycle detected among %v", stuck)
 		}
-		pools[ob.Name] = p
-		outbounds[ob.Name] = p
-		validOutbounds[ob.Name] = struct{}{}
+		pendingPools = nextPending
 	}
 
 	for _, ob := range cfg.Outbounds {
@@ -1619,8 +1662,9 @@ func buildRuntimeState(
 		}
 	}
 
-	rules := make([]router.RuleSpec, len(cfg.Routes))
-	for i, r := range cfg.Routes {
+	effectiveRoutes, ruleGroups := cfg.EffectiveRoutes()
+	rules := make([]router.RuleSpec, len(effectiveRoutes))
+	for i, r := range effectiveRoutes {
 		rules[i] = toRouterRule(r)
 	}
 
@@ -1683,6 +1727,7 @@ func buildRuntimeState(
 		guard:          guard,
 		resolver:       resolver,
 		router:         router.New(subjPolicies, rules, cfg.DefaultOutbound),
+		ruleGroups:     ruleGroups,
 		outbounds:      outbounds,
 		rawOutbounds:   rawOutbounds,
 		outboundCfgs:   outboundCfgByName,

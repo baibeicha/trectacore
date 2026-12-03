@@ -106,9 +106,12 @@ func New(cfg Config) (*Dialer, error) {
 
 	tr := strings.ToLower(strings.TrimSpace(cfg.Transport))
 	switch tr {
-	case "", "tcp", "ws", "splithttp", "xhttp":
+	case "", "tcp", "raw", "ws", "splithttp", "xhttp":
 	default:
 		return nil, fmt.Errorf("vless: unsupported transport %q", cfg.Transport)
+	}
+	if tr == "raw" {
+		tr = "tcp"
 	}
 	if tr == "xhttp" {
 		tr = "splithttp"

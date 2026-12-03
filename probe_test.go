@@ -527,3 +527,59 @@ func TestBenchmarkGroupAndCheckLeaks(t *testing.T) {
 		t.Fatalf("expected IPv4 exit IPs, got %+v", leak)
 	}
 }
+
+type closerProbeDialer struct {
+	closed *atomic.Bool
+	fn     func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (d *closerProbeDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.fn(ctx, network, addr)
+}
+
+func (d *closerProbeDialer) Close() error {
+	d.closed.Store(true)
+	return nil
+}
+
+func TestProbeOutboundConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var closed atomic.Bool
+	reg := trectacore.DefaultRegistry()
+	reg.Register("mock-closer", func(spec transport.Spec) (transport.Dialer, error) {
+		return &closerProbeDialer{
+			closed: &closed,
+			fn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var nd net.Dialer
+				return nd.DialContext(ctx, network, addr)
+			},
+		}, nil
+	})
+
+	res := trectacore.ProbeOutboundConfig(context.Background(), reg, trectacore.OutboundConfig{
+		Name: "node-1",
+		Type: "mock-closer",
+	}, srv.URL, 2*time.Second)
+
+	if !res.OK {
+		t.Fatalf("expected ProbeOutboundConfig OK, got error=%q", res.Error)
+	}
+	if res.Outbound != "node-1" || res.Type != "mock-closer" || res.LatencyMS <= 0 {
+		t.Fatalf("unexpected ProbeOutboundConfig result: %+v", res)
+	}
+	if !closed.Load() {
+		t.Fatal("expected ProbeOutboundConfig to close io.Closer dialer")
+	}
+
+	blockRes := trectacore.ProbeOutboundConfig(context.Background(), reg, trectacore.OutboundConfig{
+		Name: "block",
+		Type: "block",
+	}, srv.URL, 2*time.Second)
+	if blockRes.OK || blockRes.Error == "" {
+		t.Fatalf("expected block outbound probe to fail, got %+v", blockRes)
+	}
+}

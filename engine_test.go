@@ -1142,3 +1142,184 @@ func TestEngineModeGroupFilterStatsAndExplainRoute(t *testing.T) {
 		t.Fatalf("unexpected direct OutboundStats: %+v (all=%+v)", ds, snap.Outbounds)
 	}
 }
+
+func TestNestedPoolTopologicalOrderAndCycleDetection(t *testing.T) {
+	t.Run("ForwardReferenceNestedPoolSucceeds", func(t *testing.T) {
+		cfg := trectacore.DefaultConfig()
+		// Proxy (select) appears BEFORE Auto-Best (url-test) in Outbounds slice.
+		cfg.Outbounds = []trectacore.OutboundConfig{
+			{Name: "direct", Type: "direct"},
+			{
+				Name: "Proxy",
+				Type: "pool",
+				Pool: &trectacore.PoolConfig{
+					Strategy: "select",
+					Selected: "Auto-Best",
+					Members:  []string{"Auto-Best", "direct"},
+				},
+			},
+			{
+				Name: "Auto-Best",
+				Type: "pool",
+				Pool: &trectacore.PoolConfig{
+					Strategy: "url-test",
+					Members:  []string{"direct"},
+				},
+			},
+		}
+		cfg.DefaultOutbound = "Proxy"
+
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		eng, err := trectacore.New(cfg)
+		if err != nil {
+			t.Fatalf("New with forward-referenced nested pool failed: %v", err)
+		}
+		defer func() { _ = eng.Shutdown(context.Background()) }()
+
+		exp := eng.ExplainRoute(router.Input{Host: "example.com"})
+		if exp.TargetOutbound != "Proxy" || exp.ResolvedLeader != "Auto-Best" {
+			t.Fatalf("unexpected ExplainRoute for nested pool: %+v", exp)
+		}
+	})
+
+	t.Run("MutualPoolCycleRejected", func(t *testing.T) {
+		cfg := trectacore.DefaultConfig()
+		cfg.Outbounds = []trectacore.OutboundConfig{
+			{Name: "direct", Type: "direct"},
+			{
+				Name: "pool-a",
+				Type: "pool",
+				Pool: &trectacore.PoolConfig{
+					Strategy: "select",
+					Members:  []string{"pool-b"},
+				},
+			},
+			{
+				Name: "pool-b",
+				Type: "pool",
+				Pool: &trectacore.PoolConfig{
+					Strategy: "select",
+					Members:  []string{"pool-a"},
+				},
+			},
+		}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected Validate() to reject mutual pool cycle")
+		}
+		if _, err := trectacore.New(cfg); err == nil {
+			t.Fatal("expected New() to reject mutual pool cycle")
+		}
+	})
+}
+
+func TestRouteGroupsRuleProfilesAndExplainRoute(t *testing.T) {
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "direct"},
+		{Name: "proxy-a", Type: "direct"},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{
+			Match:    trectacore.MatchRule{ExactDomains: []string{"explicit.example.com"}},
+			Outbound: "direct",
+		},
+	}
+	cfg.RouteGroups = []trectacore.RouteGroupConfig{
+		{
+			Name:     "ads",
+			Enabled:  true,
+			Outbound: "block",
+			Routes: []trectacore.RouteConfig{
+				{Match: trectacore.MatchRule{DomainSuffix: []string{".ads.example.com"}}},
+			},
+		},
+		{
+			Name:     "streaming",
+			Enabled:  false,
+			Outbound: "proxy-a",
+			Routes: []trectacore.RouteConfig{
+				{Match: trectacore.MatchRule{ExactDomains: []string{"override.stream.example.com"}}, Outbound: "direct"},
+				{Match: trectacore.MatchRule{DomainSuffix: []string{".stream.example.com"}}},
+			},
+		},
+	}
+	cfg.RuleProfiles = []trectacore.RuleProfileConfig{
+		{
+			Name:            "media",
+			Mode:            "rule",
+			DefaultOutbound: "direct",
+			EnabledGroups:   []string{"streaming"},
+			GroupOutbounds:  map[string]string{"streaming": "proxy-a"},
+		},
+		{
+			Name:            "global-proxy",
+			Mode:            "global",
+			DefaultOutbound: "proxy-a",
+		},
+	}
+	cfg.ActiveRuleProfile = "media"
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// Before applying profile: "ads" is enabled, "streaming" is disabled.
+	effRoutes, effGroups := cfg.EffectiveRoutes()
+	if len(effRoutes) != 2 || effGroups[0] != "" || effGroups[1] != "ads" || effRoutes[1].Outbound != "block" {
+		t.Fatalf("unexpected initial EffectiveRoutes: routes=%+v groups=%+v", effRoutes, effGroups)
+	}
+
+	// Apply "media" profile: enables "streaming", disables "ads".
+	if err := cfg.ApplyRuleProfile("media"); err != nil {
+		t.Fatalf("ApplyRuleProfile(media): %v", err)
+	}
+	if cfg.ActiveRuleProfile != "media" {
+		t.Fatalf("expected ActiveRuleProfile=media, got %q", cfg.ActiveRuleProfile)
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	expExplicit := eng.ExplainRoute(router.Input{Host: "explicit.example.com"})
+	if expExplicit.TargetOutbound != "direct" || expExplicit.MatchedRuleGroup != "" {
+		t.Fatalf("unexpected explicit ExplainRoute: %+v", expExplicit)
+	}
+
+	expGroup := eng.ExplainRoute(router.Input{Host: "video.stream.example.com"})
+	if expGroup.TargetOutbound != "proxy-a" || expGroup.MatchedRuleGroup != "streaming" {
+		t.Fatalf("unexpected group ExplainRoute: %+v", expGroup)
+	}
+
+	expOverride := eng.ExplainRoute(router.Input{Host: "override.stream.example.com"})
+	if expOverride.TargetOutbound != "direct" || expOverride.MatchedRuleGroup != "streaming" {
+		t.Fatalf("unexpected group override ExplainRoute: %+v", expOverride)
+	}
+
+	// Disabled group "ads" should fall through to default.
+	expAds := eng.ExplainRoute(router.Input{Host: "tracker.ads.example.com"})
+	if expAds.TargetOutbound != "direct" || expAds.MatchedRuleGroup != "" {
+		t.Fatalf("expected disabled group to fall through to default, got %+v", expAds)
+	}
+
+	// Validation error cases.
+	t.Run("ValidationErrors", func(t *testing.T) {
+		badGroup := trectacore.DefaultConfig()
+		badGroup.RouteGroups = []trectacore.RouteGroupConfig{
+			{Name: "g1", Outbound: "missing", Routes: []trectacore.RouteConfig{{Match: trectacore.MatchRule{ExactDomains: []string{"a.com"}}}}},
+		}
+		if err := badGroup.Validate(); err == nil {
+			t.Fatal("expected error for unknown route_group outbound")
+		}
+
+		badProfile := trectacore.DefaultConfig()
+		badProfile.ActiveRuleProfile = "nonexistent"
+		if err := badProfile.Validate(); err == nil {
+			t.Fatal("expected error for unknown active_rule_profile")
+		}
+	})
+}

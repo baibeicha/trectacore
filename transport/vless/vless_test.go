@@ -494,3 +494,40 @@ func TestVLESSDialOnConnAndInvalidUUID(t *testing.T) {
 		t.Fatalf("DialOnConn mismatch")
 	}
 }
+
+func TestVLESSRawTransport(t *testing.T) {
+	uuidBytes, _ := parseUUID(testUUIDStr)
+	addr, stop := startMockVLESSServer(t, uuidBytes, false, false, nil)
+	defer stop()
+
+	reg := transport.NewRegistry()
+	Register(reg)
+
+	dialerAny, err := reg.Build(transport.Spec{
+		Type:      "vless",
+		Addr:      addr,
+		UUID:      testUUIDStr,
+		Transport: "raw",
+	})
+	if err != nil {
+		t.Fatalf("Registry.Build(raw): %v", err)
+	}
+
+	conn, err := dialerAny.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext TCP: %v", err)
+	}
+	defer conn.Close()
+
+	msg := []byte("vless-raw-hello")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("TCP mismatch: got %q want %q", got, msg)
+	}
+}

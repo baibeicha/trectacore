@@ -95,18 +95,83 @@ func (e *Engine) ProbeOutbound(ctx context.Context, outboundName, testURL, geoUR
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	tr, err := executeHTTPProbe(probeCtx, dialer, testURL, &res)
+	if tr != nil {
+		defer tr.CloseIdleConnections()
+	}
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	if geoURL != "" {
+		geoClient := &http.Client{Transport: tr}
+		fetchProbeGeo(probeCtx, geoClient, geoURL, &res)
+	}
+	return res
+}
+
+// ProbeOutboundConfig performs a standalone one-shot HTTP GET probe against an
+// OutboundConfig without requiring a running Engine. If reg is nil,
+// DefaultRegistry() is used. Any io.Closer dialer is closed before returning.
+func ProbeOutboundConfig(ctx context.Context, reg *transport.Registry, ob OutboundConfig, testURL string, timeout time.Duration) ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if testURL == "" {
+		testURL = defaultProbeURL
+	}
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	}
+	res := ProbeResult{
+		Outbound:  ob.Name,
+		Type:      ob.Type,
+		TargetURL: testURL,
+		CheckedAt: time.Now(),
+	}
+	if strings.EqualFold(ob.Type, "block") || ob.Name == "block" {
+		res.Error = ErrOutboundBlocked.Error()
+		return res
+	}
+	if reg == nil {
+		reg = DefaultRegistry()
+	}
+
+	dialer, err := reg.Build(OutboundSpec(ob, timeout, nil, nil, nil, nil))
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if closer, ok := dialer.(io.Closer); ok {
+		defer closer.Close()
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	tr, err := executeHTTPProbe(probeCtx, dialer, testURL, &res)
+	if tr != nil {
+		defer tr.CloseIdleConnections()
+	}
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	return res
+}
+
+func executeHTTPProbe(ctx context.Context, dialer transport.Dialer, testURL string, res *ProbeResult) (*http.Transport, error) {
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(dctx, network, addr)
 		},
 		DisableKeepAlives: true,
 	}
-	defer tr.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, testURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return tr, err
 	}
 	req.Header.Set("User-Agent", probeUserAgent)
 
@@ -121,25 +186,18 @@ func (e *Engine) ProbeOutbound(ctx context.Context, outboundName, testURL, geoUR
 	resp, err := probeClient.Do(req)
 	rtt := time.Since(start)
 	if err != nil {
-		res.Error = err.Error()
-		return res
+		return tr, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		res.Error = fmt.Sprintf("http status %d", resp.StatusCode)
-		return res
+		return tr, fmt.Errorf("http status %d", resp.StatusCode)
 	}
 
 	res.OK = true
 	res.LatencyMS = max(int64(1), rtt.Milliseconds())
-
-	if geoURL != "" {
-		geoClient := &http.Client{Transport: tr}
-		fetchProbeGeo(probeCtx, geoClient, geoURL, &res)
-	}
-	return res
+	return tr, nil
 }
 
 // BenchmarkOutbounds probes all configured non-"block" outbounds concurrently
