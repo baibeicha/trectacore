@@ -862,6 +862,12 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	}
 
 	e.activeConns.Add(1)
+	e.emit(pipeline.TrafficEvent{
+		Request:  meta,
+		Outbound: usedName,
+		Duration: time.Since(start),
+		State:    pipeline.EventStateOpen,
+	})
 	return &trackedPacketConn{
 		PacketConn: pc,
 		engine:     e,
@@ -908,6 +914,7 @@ func (c *trackedPacketConn) Close() error {
 			Duration: time.Since(c.start),
 			BytesIn:  c.bytesIn.Load(),
 			BytesOut: c.bytesOut.Load(),
+			State:    pipeline.EventStateClosed,
 		})
 	})
 	return err
@@ -1322,12 +1329,20 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		}
 		defer mitmTransport.CloseIdleConnections()
 		mitmRT := wrapRoundTripper(st, mitmTransport)
+		e.emit(pipeline.TrafficEvent{
+			Request:    meta,
+			Outbound:   outboundName + "(mitm)",
+			StatusCode: http.StatusOK,
+			Duration:   time.Since(start),
+			State:      pipeline.EventStateOpen,
+		})
 		st.mitm.ServeConnect(w, r, dialUpstream, mitmRT)
 		e.emit(pipeline.TrafficEvent{
 			Request:    meta,
 			Outbound:   outboundName + "(mitm)",
 			StatusCode: http.StatusOK,
 			Duration:   time.Since(start),
+			State:      pipeline.EventStateClosed,
 		})
 		return
 	}
@@ -1375,16 +1390,25 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 	e.activeConns.Add(1)
 	defer e.activeConns.Add(-1)
 
+	var targetIP string
+	if upstreamConn.RemoteAddr() != nil {
+		targetIP = upstreamConn.RemoteAddr().String()
+	}
+	e.emit(pipeline.TrafficEvent{
+		Request:    meta,
+		Outbound:   outboundName,
+		TargetIP:   targetIP,
+		StatusCode: http.StatusOK,
+		Duration:   time.Since(start),
+		State:      pipeline.EventStateOpen,
+	})
+
 	var clientReader io.Reader = clientConn
 	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
 		clientReader = io.MultiReader(bufRW.Reader, clientConn)
 	}
 
 	bytesOut, bytesIn := copyBidirectional(clientConn, clientReader, upstreamConn)
-	var targetIP string
-	if upstreamConn.RemoteAddr() != nil {
-		targetIP = upstreamConn.RemoteAddr().String()
-	}
 
 	e.emit(pipeline.TrafficEvent{
 		Request:    meta,
@@ -1394,6 +1418,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		Duration:   time.Since(start),
 		BytesIn:    bytesIn,
 		BytesOut:   bytesOut,
+		State:      pipeline.EventStateClosed,
 	})
 }
 

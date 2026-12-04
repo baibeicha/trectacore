@@ -85,7 +85,14 @@ type RequestMeta struct {
 	StartedAt   time.Time `json:"started_at"`
 }
 
-// TrafficEvent captures the final outcome of a proxied request or connection.
+const (
+	// EventStateOpen indicates an active connection that just opened (before close stats arrive).
+	EventStateOpen = "open"
+	// EventStateClosed indicates a completed connection carrying final byte/duration totals.
+	EventStateClosed = "closed"
+)
+
+// TrafficEvent captures the state or final outcome of a proxied request or connection.
 type TrafficEvent struct {
 	Request       RequestMeta   `json:"request"`
 	Outbound      string        `json:"outbound"`
@@ -96,6 +103,7 @@ type TrafficEvent struct {
 	BytesOut      int64         `json:"bytes_out"`
 	Error         string        `json:"error,omitempty"`
 	BlockedReason string        `json:"blocked_reason,omitempty"`
+	State         string        `json:"state,omitempty"`
 }
 
 // RingBuffer stores the most recent TrafficEvents in memory with fixed capacity.
@@ -117,7 +125,9 @@ func NewRingBuffer(capacity int) *RingBuffer {
 	}
 }
 
-// Push records a copy of ev into the ring buffer, overwriting the oldest entry when full.
+// Push records a copy of ev into the ring buffer, updating an existing entry in place
+// when Request.ID matches (e.g., transitioning "open" -> "closed"), or overwriting the
+// oldest entry when full.
 func (rb *RingBuffer) Push(ev TrafficEvent) {
 	if rb == nil || len(rb.buf) == 0 {
 		return
@@ -125,6 +135,20 @@ func (rb *RingBuffer) Push(ev TrafficEvent) {
 	ev.Request.Subject = cloneSubject(ev.Request.Subject)
 
 	rb.mu.Lock()
+	if ev.Request.ID != "" {
+		total := rb.head
+		if rb.full {
+			total = len(rb.buf)
+		}
+		for i := 0; i < total; i++ {
+			idx := (rb.head - 1 - i + len(rb.buf)) % len(rb.buf)
+			if rb.buf[idx].Request.ID == ev.Request.ID {
+				rb.buf[idx] = ev
+				rb.mu.Unlock()
+				return
+			}
+		}
+	}
 	rb.buf[rb.head] = ev
 	rb.head = (rb.head + 1) % len(rb.buf)
 	if rb.head == 0 {

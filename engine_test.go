@@ -875,7 +875,7 @@ func TestEngineDialTargetPacketViaPacketDialerAndPool(t *testing.T) {
 	defer cancel()
 	events := eng.SubscribeEvents(ctx)
 
-	// 1. Pool failover + UDP TrafficEvent on Close
+	// 1. Pool failover + immediate UDP open event + close event with byte totals
 	pc, err := eng.DialTargetPacket(context.Background(), pipeline.Subject{}, "pool.udp.test:53")
 	if err != nil {
 		t.Fatalf("pool DialTargetPacket failed: %v", err)
@@ -883,6 +883,15 @@ func TestEngineDialTargetPacketViaPacketDialerAndPool(t *testing.T) {
 	if snap := eng.Snapshot(); snap.ActiveConns != 1 {
 		t.Fatalf("expected ActiveConns=1 while packet conn open, got %d", snap.ActiveConns)
 	}
+	select {
+	case ev := <-events:
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-pool/pkt-ok" || ev.State != pipeline.EventStateOpen {
+			t.Fatalf("unexpected initial UDP open TrafficEvent: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial UDP open TrafficEvent")
+	}
+
 	if _, err := pc.WriteTo([]byte("ping"), &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}); err != nil {
 		t.Fatalf("WriteTo: %v", err)
 	}
@@ -900,11 +909,11 @@ func TestEngineDialTargetPacketViaPacketDialerAndPool(t *testing.T) {
 
 	select {
 	case ev := <-events:
-		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-pool/pkt-ok" || ev.BytesOut != 4 || ev.BytesIn != 4 {
-			t.Fatalf("unexpected UDP TrafficEvent: %+v", ev)
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-pool/pkt-ok" || ev.State != pipeline.EventStateClosed || ev.BytesOut != 4 || ev.BytesIn != 4 {
+			t.Fatalf("unexpected UDP close TrafficEvent: %+v", ev)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for UDP TrafficEvent")
+		t.Fatal("timed out waiting for UDP close TrafficEvent")
 	}
 
 	// 2. Graph routing to PacketDialer
@@ -912,14 +921,128 @@ func TestEngineDialTargetPacketViaPacketDialerAndPool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("graph DialTargetPacket failed: %v", err)
 	}
+	select {
+	case ev := <-events:
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-graph->[pkt-ok]" || ev.State != pipeline.EventStateOpen {
+			t.Fatalf("unexpected graph UDP open TrafficEvent: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for graph UDP open TrafficEvent")
+	}
 	_ = gpc.Close()
 	select {
 	case ev := <-events:
-		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-graph->[pkt-ok]" {
-			t.Fatalf("unexpected graph UDP TrafficEvent: %+v", ev)
+		if ev.Request.Protocol != "udp" || ev.Outbound != "pkt-graph->[pkt-ok]" || ev.State != pipeline.EventStateClosed {
+			t.Fatalf("unexpected graph UDP close TrafficEvent: %+v", ev)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for graph UDP TrafficEvent")
+		t.Fatal("timed out waiting for graph UDP close TrafficEvent")
+	}
+	if recent := eng.RecentEvents(10); len(recent) != 2 {
+		t.Fatalf("expected 2 deduplicated recent UDP events, got %d (%+v)", len(recent), recent)
+	}
+}
+
+func TestEngineConnectEmitsOpenBeforeClose(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen echo: %v", err)
+	}
+	defer func() { _ = echoLn.Close() }()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen proxy: %v", err)
+	}
+	go func() { _ = eng.Serve(proxyLn) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := eng.SubscribeEvents(ctx)
+
+	c, err := net.Dial("tcp", proxyLn.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial proxy: %v", err)
+	}
+	target := echoLn.Addr().String()
+	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+	if _, err := io.WriteString(c, req); err != nil {
+		_ = c.Close()
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(c)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		_ = c.Close()
+		t.Fatalf("CONNECT status = %q err=%v", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = c.Close()
+			t.Fatalf("read CONNECT headers: %v", err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+
+	// Open event must arrive while tunnel is still open!
+	var openID string
+	select {
+	case ev := <-events:
+		if ev.Request.Protocol != "connect" || ev.State != pipeline.EventStateOpen || ev.StatusCode != http.StatusOK {
+			_ = c.Close()
+			t.Fatalf("unexpected CONNECT open event: %+v", ev)
+		}
+		openID = ev.Request.ID
+	case <-time.After(time.Second):
+		_ = c.Close()
+		t.Fatal("timed out waiting for immediate CONNECT open event")
+	}
+
+	if _, err := io.WriteString(c, "hello"); err != nil {
+		_ = c.Close()
+		t.Fatalf("write tunnel payload: %v", err)
+	}
+	reply := make([]byte, 5)
+	if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "hello" {
+		_ = c.Close()
+		t.Fatalf("read tunnel echo = %q err=%v", reply, err)
+	}
+	_ = c.Close()
+
+	select {
+	case ev := <-events:
+		if ev.Request.ID != openID || ev.State != pipeline.EventStateClosed || ev.BytesIn != 5 || ev.BytesOut != 5 {
+			t.Fatalf("unexpected CONNECT close event: %+v (openID=%q)", ev, openID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for CONNECT close event")
+	}
+
+	if recent := eng.RecentEvents(10); len(recent) != 1 || recent[0].State != pipeline.EventStateClosed || recent[0].BytesIn != 5 {
+		t.Fatalf("expected 1 updated CONNECT event in RingBuffer, got %+v", recent)
 	}
 }
 

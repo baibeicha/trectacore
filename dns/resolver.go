@@ -819,9 +819,13 @@ func normalizeUpstreams(in []string) []string {
 	var out []string
 	for _, u := range in {
 		u = strings.TrimSpace(u)
-		if u != "" {
-			out = append(out, u)
+		if u == "" {
+			continue
 		}
+		if !strings.EqualFold(u, "system") && !strings.Contains(u, "://") {
+			u = "udp://" + u
+		}
+		out = append(out, u)
 	}
 	return out
 }

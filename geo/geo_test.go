@@ -439,11 +439,23 @@ include:extra
 				_ = db.MatchGeoIP("private", netip.MustParseAddr("127.0.0.1"))
 				_ = db.MatchGeoSite("media", "edge.stream.test")
 				_ = db.MatchGeoSite("youtube", "www.youtube.com")
+				_ = db.MatchedGeoIPCodes(netip.MustParseAddr("178.124.1.1"))
+				_ = db.MatchedGeoSiteCategories("edge.stream.test")
 				_ = db.Stats()
 			}
 		}()
 	}
 	wg.Wait()
+
+	if got := db.MatchedGeoIPCodes(netip.MustParseAddr("178.124.10.1")); len(got) != 1 || got[0] != "by" {
+		t.Fatalf("MatchedGeoIPCodes(178.124.10.1) = %v, want [by]", got)
+	}
+	if got := db.MatchedGeoIPCodes(netip.MustParseAddr("127.0.0.1")); len(got) != 1 || got[0] != "private" {
+		t.Fatalf("MatchedGeoIPCodes(127.0.0.1) = %v, want [private]", got)
+	}
+	if got := db.MatchedGeoSiteCategories("edge.stream.test"); len(got) != 2 || got[0] != "media" || got[1] != "private" {
+		t.Fatalf("MatchedGeoSiteCategories(edge.stream.test) = %v, want [media private]", got)
+	}
 }
 
 func TestLoadErrors(t *testing.T) {

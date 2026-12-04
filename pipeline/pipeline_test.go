@@ -41,6 +41,33 @@ func TestRingBufferWrapAndLimit(t *testing.T) {
 	if len(lastTwo) != 2 || lastTwo[0].Request.Host != "d" || lastTwo[1].Request.Host != "e" {
 		t.Fatalf("unexpected limited ring contents: %+v", lastTwo)
 	}
+
+	// Verify Push updates matching non-empty Request.ID in place without duplicating rows.
+	rbUpd := NewRingBuffer(4)
+	rbUpd.Push(TrafficEvent{
+		Request:  RequestMeta{ID: "req-1", Host: "example.com"},
+		Outbound: "Proxy",
+		State:    EventStateOpen,
+	})
+	rbUpd.Push(TrafficEvent{
+		Request:  RequestMeta{ID: "req-2", Host: "other.com"},
+		Outbound: "direct",
+		State:    EventStateOpen,
+	})
+	rbUpd.Push(TrafficEvent{
+		Request:  RequestMeta{ID: "req-1", Host: "example.com"},
+		Outbound: "Proxy",
+		BytesIn:  512,
+		BytesOut: 128,
+		State:    EventStateClosed,
+	})
+	if rbUpd.Len() != 2 {
+		t.Fatalf("expected ring len 2 after in-place ID update, got %d", rbUpd.Len())
+	}
+	items := rbUpd.List(0)
+	if items[0].Request.ID != "req-1" || items[0].State != EventStateClosed || items[0].BytesIn != 512 {
+		t.Fatalf("expected req-1 updated in place, got %+v", items)
+	}
 }
 
 func TestEventHubSubscribeAndCancel(t *testing.T) {

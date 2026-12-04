@@ -224,23 +224,51 @@ func (t *ipTable) match(code string, ip netip.Addr) bool {
 	if t == nil {
 		return false
 	}
-	sets := t.byCode[code]
+	return matchCodeSets(t.byCode[code], ip, true)
+}
+
+func (t *ipTable) matchedCodes(ip netip.Addr) []string {
+	if t == nil || !ip.IsValid() {
+		return nil
+	}
+	var out []string
+	for code, sets := range t.byCode {
+		if matchCodeSets(sets, ip, false) {
+			out = append(out, code)
+		}
+	}
+	return out
+}
+
+func matchCodeSets(sets []*ipCodeSet, ip netip.Addr, includeInverse bool) bool {
 	if len(sets) == 0 {
 		return false
 	}
+	var (
+		hasV4 bool
+		v4    uint32
+		v6    u128
+	)
+	if ip.Is4() {
+		raw := ip.As4()
+		v4 = binary.BigEndian.Uint32(raw[:])
+		hasV4 = true
+	} else {
+		raw := ip.As16()
+		v6 = u128{
+			hi: binary.BigEndian.Uint64(raw[:8]),
+			lo: binary.BigEndian.Uint64(raw[8:]),
+		}
+	}
 	for _, s := range sets {
+		if s.inverse && !includeInverse {
+			continue
+		}
 		var hit bool
-		if ip.Is4() {
-			raw := ip.As4()
-			v := binary.BigEndian.Uint32(raw[:])
-			hit = containsIP4(s.v4, v)
+		if hasV4 {
+			hit = containsIP4(s.v4, v4)
 		} else {
-			raw := ip.As16()
-			v := u128{
-				hi: binary.BigEndian.Uint64(raw[:8]),
-				lo: binary.BigEndian.Uint64(raw[8:]),
-			}
-			hit = containsIP6(s.v6, v)
+			hit = containsIP6(s.v6, v6)
 		}
 		if s.inverse {
 			hit = !hit

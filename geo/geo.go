@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -244,6 +245,79 @@ func (db *DB) MatchGeoIP(code string, ip netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// MatchedGeoIPCodes returns all loaded GeoIP country/network codes (plus built-in
+// "private" when enabled) matching ip, sorted alphabetically.
+func (db *DB) MatchedGeoIPCodes(ip netip.Addr) []string {
+	if db == nil || !ip.IsValid() {
+		return nil
+	}
+	ip = ip.Unmap()
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(code string) {
+		code = normalizeCode(code)
+		if code == "" {
+			return
+		}
+		if _, ok := seen[code]; ok {
+			return
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+	}
+
+	if !db.disableBuiltin && isBuiltinPrivateIP(ip) {
+		add("private")
+	}
+	if db.mmdb != nil {
+		if code := db.mmdb.lookupCode(ip); code != "" {
+			add(code)
+		}
+	}
+	if db.ipTable != nil {
+		for _, code := range db.ipTable.matchedCodes(ip) {
+			add(code)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// MatchedGeoSiteCategories returns all loaded (and non-overridden built-in) GeoSite
+// categories matching host, sorted alphabetically.
+func (db *DB) MatchedGeoSiteCategories(host string) []string {
+	if db == nil {
+		return nil
+	}
+	normHost := normalizeHost(host)
+	if normHost == "" {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	for name, sc := range db.sites {
+		if sc != nil && sc.match("", false, normHost) {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	if !db.disableBuiltin && db.builtinSites != nil {
+		for name, sc := range db.builtinSites {
+			if _, overridden := db.sites[name]; overridden {
+				continue
+			}
+			if sc != nil && sc.match("", false, normHost) {
+				if _, ok := seen[name]; !ok {
+					seen[name] = struct{}{}
+					out = append(out, name)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // MatchGeoSite reports whether host matches the GeoSite category selector
