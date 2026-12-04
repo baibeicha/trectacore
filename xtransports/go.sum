@@ -1,7 +1,7 @@
 github.com/andybalholm/brotli v1.0.6 h1:Yf9fFpf49Zrxb9NlQaluyE92/+X7UVHlhMNJN2sxfOI=
 github.com/andybalholm/brotli v1.0.6/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHGRSepvi9Eig=
-github.com/baibeicha/trectacore v0.1.0-b.2 h1:L5JId/zsCgZxUx11zVwnTlN8kQiN1lppU3IHMQXiXug=
-github.com/baibeicha/trectacore v0.1.0-b.2/go.mod h1:4qHTJMgnhNjzM/p8FxPz/Qm2JXV29xI7ZPz9eSidn6c=
+github.com/baibeicha/trectacore v0.1.0-b.3 h1:NR01m3+sQb1ygHwro6IQ8oD/f292eE7hFXTtbp/CJCE=
+github.com/baibeicha/trectacore v0.1.0-b.3/go.mod h1:4qHTJMgnhNjzM/p8FxPz/Qm2JXV29xI7ZPz9eSidn6c=
 github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
 github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
 github.com/klauspost/compress v1.17.4 h1:Ej5ixsIri7BrIjBkRZLTo6ghwrEtHFk7ijlczPW4fZ4=
