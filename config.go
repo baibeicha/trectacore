@@ -42,6 +42,7 @@ type Config struct {
 	Mode            string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "rule" (default) | "global" | "direct"
 	Listeners       []ListenerConfig     `json:"listeners" yaml:"listeners"`
 	DNS             DNSConfig            `json:"dns" yaml:"dns"`
+	Geo             GeoConfig            `json:"geo,omitempty" yaml:"geo,omitempty"`
 	SSRF            SSRFConfig           `json:"ssrf" yaml:"ssrf"`
 	Chaos           chaos.Policy         `json:"chaos" yaml:"chaos"`
 	VCR             VCRConfig            `json:"vcr" yaml:"vcr"`
@@ -60,6 +61,16 @@ type Config struct {
 	IdleTimeout     time.Duration        `json:"idle_timeout" yaml:"idle_timeout"`
 	LatencyTest     LatencyConfig        `json:"latency_test,omitempty" yaml:"latency_test,omitempty"`
 	Subscriptions   []SubscriptionConfig `json:"subscriptions,omitempty" yaml:"subscriptions,omitempty"`
+}
+
+// GeoConfig configures GeoIP/GeoSite databases and lazy DNS resolution for GeoIP matching.
+type GeoConfig struct {
+	GeoIPPath              string `json:"geoip_path,omitempty" yaml:"geoip_path,omitempty"`
+	GeoSitePath            string `json:"geosite_path,omitempty" yaml:"geosite_path,omitempty"`
+	GeoIPURL               string `json:"geoip_url,omitempty" yaml:"geoip_url,omitempty"`
+	GeoSiteURL             string `json:"geosite_url,omitempty" yaml:"geosite_url,omitempty"`
+	ResolveForGeoIP        *bool  `json:"resolve_for_geoip,omitempty" yaml:"resolve_for_geoip,omitempty"`
+	DisableBuiltinFallback bool   `json:"disable_builtin_fallback,omitempty" yaml:"disable_builtin_fallback,omitempty"`
 }
 
 // LatencyConfig configures active outbound latency and exit Geo/IP probing.
@@ -348,6 +359,8 @@ type MatchRule struct {
 	DomainSuffix   []string          `json:"domain_suffix,omitempty" yaml:"domain_suffix,omitempty"`
 	DomainKeywords []string          `json:"domain_keywords,omitempty" yaml:"domain_keywords,omitempty"`
 	DomainRegex    []string          `json:"domain_regex,omitempty" yaml:"domain_regex,omitempty"`
+	GeoIP          []string          `json:"geoip,omitempty" yaml:"geoip,omitempty"`
+	GeoSite        []string          `json:"geosite,omitempty" yaml:"geosite,omitempty"`
 	DestCIDRs      []string          `json:"dest_cidrs,omitempty" yaml:"dest_cidrs,omitempty"`
 	ClientCIDRs    []string          `json:"client_cidrs,omitempty" yaml:"client_cidrs,omitempty"`
 	Ports          []uint16          `json:"ports,omitempty" yaml:"ports,omitempty"`
@@ -421,6 +434,16 @@ func (c *Config) Validate() error {
 	}
 	if err := validateCIDRs("ssrf.deny_cidrs", c.SSRF.DenyCIDRs); err != nil {
 		return err
+	}
+	if strings.TrimSpace(c.Geo.GeoIPURL) != "" {
+		if err := validateHTTPURL(c.Geo.GeoIPURL); err != nil {
+			return fmt.Errorf("trectacore: geo.geoip_url has invalid url %q: %w", c.Geo.GeoIPURL, err)
+		}
+	}
+	if strings.TrimSpace(c.Geo.GeoSiteURL) != "" {
+		if err := validateHTTPURL(c.Geo.GeoSiteURL); err != nil {
+			return fmt.Errorf("trectacore: geo.geosite_url has invalid url %q: %w", c.Geo.GeoSiteURL, err)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.VCR.Mode)) {
 	case "", "off", "record", "replay", "auto":

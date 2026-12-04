@@ -20,6 +20,7 @@ import (
 
 	"github.com/baibeicha/trectacore/chaos"
 	"github.com/baibeicha/trectacore/dns"
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/inbound"
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
@@ -94,6 +95,15 @@ func WithMITMCA(ca *mitm.CA) Option {
 	}
 }
 
+// WithGeoMatcher injects a custom geo.Matcher for GeoIP and GeoSite routing.
+func WithGeoMatcher(m geo.Matcher) Option {
+	return func(e *Engine) {
+		if m != nil {
+			e.geoMatcher = m
+		}
+	}
+}
+
 // DialOption configures a Dialer created from Engine.
 type DialOption func(*Dialer)
 
@@ -142,6 +152,7 @@ type RouteExplanation struct {
 	MatchedRuleGroup string           `json:"matched_rule_group,omitempty"`
 	MatchedSource    string           `json:"matched_source"`
 	TargetOutbound   string           `json:"target_outbound"`
+	DestIP           string           `json:"dest_ip,omitempty"`
 	ResolvedLeader   string           `json:"resolved_leader,omitempty"`
 	GraphHops        []string         `json:"graph_hops,omitempty"`
 	PoolStatus       *pool.PoolStatus `json:"pool_status,omitempty"`
@@ -160,6 +171,8 @@ type runtimeState struct {
 	mode            string
 	guard           *ssrf.Guard
 	resolver        dns.Resolver
+	geoMatcher      geo.Matcher
+	needsDestIP     bool
 	router          *router.Router
 	ruleGroups      []string
 	outbounds       map[string]transport.Dialer
@@ -298,10 +311,11 @@ func (cr *captureRing) find(id string) (mitm.Exchange, bool) {
 // Engine is the central trectacore runtime supporting in-process microservice
 // clients, embedded proxy servers, atomic config hot-reload, and live telemetry.
 type Engine struct {
-	registry *transport.Registry
-	vcrStore vcr.Store
-	mitmCA   *mitm.CA
-	state    atomic.Pointer[runtimeState]
+	registry   *transport.Registry
+	vcrStore   vcr.Store
+	mitmCA     *mitm.CA
+	geoMatcher geo.Matcher
+	state      atomic.Pointer[runtimeState]
 	ring     *pipeline.RingBuffer
 	captures *captureRing
 	hub      *pipeline.EventHub
@@ -354,7 +368,7 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		}
 	}
 
-	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.captures.push, e.dialerControl)
+	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.geoMatcher, e.captures.push, e.dialerControl)
 	if err != nil {
 		e.hub.Close()
 		return nil, err
@@ -450,6 +464,8 @@ func (e *Engine) ExplainRoute(in router.Input) RouteExplanation {
 	}
 	exp.Allowed = true
 
+	in, resolvedIP := attachLazyDestIP(context.Background(), st, in)
+
 	switch mode {
 	case ModeDirect:
 		exp.TargetOutbound = "direct"
@@ -481,7 +497,38 @@ func (e *Engine) ExplainRoute(in router.Input) RouteExplanation {
 			exp.GraphHops = hops
 		}
 	}
+	if resolvedIP.IsValid() {
+		exp.DestIP = resolvedIP.String()
+	}
 	return exp
+}
+
+// SetGeoMatcher attaches or replaces the custom geo.Matcher used on future reloads.
+func (e *Engine) SetGeoMatcher(m geo.Matcher) {
+	e.mu.Lock()
+	e.geoMatcher = m
+	e.mu.Unlock()
+}
+
+// GeoMatcher returns the active geo.Matcher configured on Engine.
+func (e *Engine) GeoMatcher() geo.Matcher {
+	st := e.state.Load()
+	if st == nil {
+		return nil
+	}
+	return st.geoMatcher
+}
+
+// GeoStats returns statistics from the active GeoIP/GeoSite database if supported.
+func (e *Engine) GeoStats() (geo.Stats, bool) {
+	st := e.state.Load()
+	if st == nil || st.geoMatcher == nil {
+		return geo.Stats{}, false
+	}
+	if sp, ok := st.geoMatcher.(interface{ Stats() geo.Stats }); ok {
+		return sp.Stats(), true
+	}
+	return geo.Stats{}, false
 }
 
 // SetVCRStore attaches or replaces the external VCR store used on future reloads.
@@ -507,8 +554,9 @@ func (e *Engine) Reload(cfg *Config) error {
 	e.mu.Lock()
 	vcrStore := e.vcrStore
 	mitmCA := e.mitmCA
+	geoMatcher := e.geoMatcher
 	e.mu.Unlock()
-	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, e.captures.push, e.dialerControl)
+	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, geoMatcher, e.captures.push, e.dialerControl)
 	if err != nil {
 		return err
 	}
@@ -737,7 +785,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	start := time.Now()
 	in := buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
 
-	st, outboundName, dialer, err := e.resolveOutbound(in)
+	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    "udp",
@@ -1036,7 +1084,7 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	port := resolvePort(req.URL.Scheme, req.URL.Port())
 	in := buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
 
-	st, outboundName, dialer, err := rt.engine.resolveOutbound(in)
+	st, outboundName, dialer, err := rt.engine.resolveOutbound(req.Context(), in)
 	meta := pipeline.RequestMeta{
 		ID:          rt.engine.nextID(),
 		Protocol:    "http",
@@ -1096,7 +1144,7 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 
 	in := buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
-	_, outboundName, dialer, err := e.resolveOutbound(in)
+	_, outboundName, dialer, err := e.resolveOutbound(ctx, in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    network,
@@ -1169,11 +1217,13 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	return conn, usedName, nil
 }
 
-func (e *Engine) resolveOutbound(in router.Input) (*runtimeState, string, transport.Dialer, error) {
+func (e *Engine) resolveOutbound(ctx context.Context, in router.Input) (*runtimeState, string, transport.Dialer, error) {
 	st := e.state.Load()
 	if err := st.router.Authorize(in); err != nil {
 		return st, "", nil, err
 	}
+
+	in, _ = attachLazyDestIP(ctx, st, in)
 
 	var outboundName string
 	switch e.Mode() {
@@ -1235,7 +1285,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 
 	in := buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
-	st, outboundName, dialer, err := e.resolveOutbound(in)
+	st, outboundName, dialer, err := e.resolveOutbound(r.Context(), in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    "connect",
@@ -1454,6 +1504,7 @@ func buildRuntimeState(
 	reg *transport.Registry,
 	extVCRStore vcr.Store,
 	extCA *mitm.CA,
+	extGeo geo.Matcher,
 	onCapture func(mitm.Exchange),
 	controlFor func(*ssrf.Guard) func(string, string, syscall.RawConn) error,
 ) (*runtimeState, error) {
@@ -1483,6 +1534,19 @@ func buildRuntimeState(
 	resolver, err := buildDNSResolver(cfg.DNS, bypassCtrl)
 	if err != nil {
 		return nil, err
+	}
+
+	geoMatcher := extGeo
+	if geoMatcher == nil {
+		db, err := geo.Load(geo.Options{
+			GeoIPPath:              cfg.Geo.GeoIPPath,
+			GeoSitePath:            cfg.Geo.GeoSitePath,
+			DisableBuiltinFallback: cfg.Geo.DisableBuiltinFallback,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("trectacore: load geo database: %w", err)
+		}
+		geoMatcher = db
 	}
 
 	chaosMW := chaos.NewMiddleware(cfg.Chaos)
@@ -1640,6 +1704,7 @@ func buildRuntimeState(
 		g := &router.Graph{
 			Entry: ob.Graph.Entry,
 			Nodes: nodes,
+			Geo:   geoMatcher,
 		}
 		g.Compile()
 		graphs[ob.Name] = g
@@ -1715,12 +1780,25 @@ func buildRuntimeState(
 		})
 	}
 
+	r := router.NewWithGeo(subjPolicies, rules, cfg.DefaultOutbound, geoMatcher)
+	needsDestIP := r.NeedsDestIP()
+	if !needsDestIP {
+		for _, g := range graphs {
+			if g.NeedsDestIP() {
+				needsDestIP = true
+				break
+			}
+		}
+	}
+
 	return &runtimeState{
 		cfg:            cfg,
 		mode:           mode,
 		guard:          guard,
 		resolver:       resolver,
-		router:         router.New(subjPolicies, rules, cfg.DefaultOutbound),
+		geoMatcher:     geoMatcher,
+		needsDestIP:    needsDestIP,
+		router:         r,
 		ruleGroups:     ruleGroups,
 		outbounds:      outbounds,
 		rawOutbounds:   rawOutbounds,
@@ -1954,6 +2032,8 @@ func toRouterMatchOnly(m MatchRule) router.RuleSpec {
 		DomainSuffix:   m.DomainSuffix,
 		DomainKeywords: m.DomainKeywords,
 		DomainRegex:    m.DomainRegex,
+		GeoIP:          m.GeoIP,
+		GeoSite:        m.GeoSite,
 		DestCIDRs:      m.DestCIDRs,
 		ClientCIDRs:    m.ClientCIDRs,
 		Ports:          m.Ports,
@@ -2009,6 +2089,79 @@ func buildRouterInput(
 		}
 	}
 	return in
+}
+
+func attachLazyDestIP(ctx context.Context, st *runtimeState, in router.Input) (router.Input, *netip.Addr) {
+	if !in.DestIP.IsValid() && in.Host != "" {
+		if ip, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(in.Host), "[]")); err == nil {
+			in.DestIP = ip.Unmap()
+		}
+	}
+	var resolvedIP netip.Addr
+	if in.DestIP.IsValid() {
+		resolvedIP = in.DestIP.Unmap()
+		in.DestIP = resolvedIP
+		return in, &resolvedIP
+	}
+
+	if in.ResolveDestIP != nil {
+		orig := in.ResolveDestIP
+		var once sync.Once
+		in.ResolveDestIP = func() netip.Addr {
+			once.Do(func() {
+				if ip := orig(); ip.IsValid() {
+					resolvedIP = ip.Unmap()
+				}
+			})
+			return resolvedIP
+		}
+		return in, &resolvedIP
+	}
+
+	if st == nil || !st.needsDestIP {
+		return in, &resolvedIP
+	}
+	if st.cfg != nil && st.cfg.Geo.ResolveForGeoIP != nil && !*st.cfg.Geo.ResolveForGeoIP {
+		return in, &resolvedIP
+	}
+
+	host := strings.TrimSuffix(strings.TrimSpace(in.Host), ".")
+	if host == "" {
+		return in, &resolvedIP
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var once sync.Once
+	resolver := st.resolver
+	in.ResolveDestIP = func() netip.Addr {
+		once.Do(func() {
+			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			if resolver != nil {
+				if addrs, err := resolver.LookupIP(qctx, "ip", host); err == nil {
+					for _, a := range addrs {
+						if a.IsValid() {
+							resolvedIP = a.Unmap()
+							return
+						}
+					}
+				}
+				return
+			}
+			if addrs, err := net.DefaultResolver.LookupNetIP(qctx, "ip", host); err == nil {
+				for _, a := range addrs {
+					if a.IsValid() {
+						resolvedIP = a.Unmap()
+						return
+					}
+				}
+			}
+		})
+		return resolvedIP
+	}
+	return in, &resolvedIP
 }
 
 func buildDynamicChain(st *runtimeState, hopNames []string, _ router.Input) (transport.Dialer, error) {

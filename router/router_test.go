@@ -6,8 +6,10 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/process"
 )
@@ -379,5 +381,174 @@ func TestMatchWithDetail(t *testing.T) {
 	out, idx, src = nilRouter.MatchWithDetail(Input{Host: "other.org"}, valid)
 	if out != "direct" || idx != -1 || src != "default" {
 		t.Fatalf("nil router match: got (%q, %d, %q)", out, idx, src)
+	}
+}
+
+type stubGeoMatcher struct {
+	ips   map[netip.Addr]string
+	sites map[string][]string
+}
+
+func (s *stubGeoMatcher) MatchGeoIP(code string, ip netip.Addr) bool {
+	if s == nil || !ip.IsValid() {
+		return false
+	}
+	return strings.EqualFold(s.ips[ip.Unmap()], code)
+}
+
+func (s *stubGeoMatcher) MatchGeoSite(category string, host string) bool {
+	if s == nil {
+		return false
+	}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, pat := range s.sites[cat] {
+		if h == pat || strings.HasSuffix(h, "."+pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRouterGeoSiteGeoIPLazyResolveAndCombinators(t *testing.T) {
+	builtinGeo, err := geo.Load(geo.Options{})
+	if err != nil {
+		t.Fatalf("geo.Load: %v", err)
+	}
+	_ = builtinGeo
+
+	gm := &stubGeoMatcher{
+		ips: map[netip.Addr]string{
+			netip.MustParseAddr("178.124.128.1"): "by",
+			netip.MustParseAddr("5.255.255.70"):  "ru",
+			netip.MustParseAddr("8.8.8.8"):       "us",
+		},
+		sites: map[string][]string{
+			"youtube":   {"youtube.com", "youtu.be"},
+			"ads":       {"doubleclick.net"},
+			"google@cn": {"google.cn"},
+		},
+	}
+
+	valid := map[string]struct{}{
+		"direct": {},
+		"proxy":  {},
+		"block":  {},
+		"by-gw":  {},
+	}
+
+	r := NewWithGeo(nil, []RuleSpec{
+		// Rule 0: GeoSite ads -> block (must not trigger ResolveDestIP)
+		{GeoSite: []string{"ads"}, Outbound: "block"},
+		// Rule 1: GeoSite youtube -> proxy (must not trigger ResolveDestIP)
+		{GeoSite: []string{"youtube"}, Outbound: "proxy"},
+		// Rule 2: AllOf + Not combining GeoSite + GeoIP
+		{
+			AllOf: []RuleSpec{
+				{GeoIP: []string{"ru", "by"}},
+				{Not: &RuleSpec{GeoSite: []string{"google@cn"}}},
+			},
+			Outbound: "by-gw",
+		},
+		// Rule 3: AnyOf with GeoIP "us" OR DestCIDRs -> proxy
+		{
+			AnyOf: []RuleSpec{
+				{GeoIP: []string{"us"}},
+				{DestCIDRs: []string{"1.1.1.0/24"}},
+			},
+			Outbound: "proxy",
+		},
+	}, "direct", gm)
+
+	if !r.NeedsDestIP() {
+		t.Fatal("expected NeedsDestIP() = true when GeoIP/DestCIDRs rules are present")
+	}
+	noIPRouter := NewWithGeo(nil, []RuleSpec{{GeoSite: []string{"youtube"}, Outbound: "proxy"}}, "direct", gm)
+	if noIPRouter.NeedsDestIP() {
+		t.Fatal("expected NeedsDestIP() = false for domain/geosite-only router")
+	}
+
+	// 1. GeoSite rule matches early -> ResolveDestIP must NOT be called.
+	var resolveCalls atomic.Int32
+	out, idx, _ := r.MatchWithDetail(Input{
+		Host: "www.youtube.com",
+		ResolveDestIP: func() netip.Addr {
+			resolveCalls.Add(1)
+			return netip.MustParseAddr("8.8.8.8")
+		},
+	}, valid)
+	if out != "proxy" || idx != 1 {
+		t.Fatalf("expected (proxy, 1), got (%q, %d)", out, idx)
+	}
+	if resolveCalls.Load() != 0 {
+		t.Fatalf("expected ResolveDestIP not to be called when earlier GeoSite rule matched, got %d calls", resolveCalls.Load())
+	}
+
+	// 2. Domain does not match earlier GeoSite rules -> reaches GeoIP rules;
+	// ResolveDestIP must be called AT MOST ONCE even when multiple GeoIP rules evaluate!
+	resolveCalls.Store(0)
+	out, idx, _ = r.MatchWithDetail(Input{
+		Host: "dns.google",
+		ResolveDestIP: func() netip.Addr {
+			resolveCalls.Add(1)
+			return netip.MustParseAddr("8.8.8.8")
+		},
+	}, valid)
+	if out != "proxy" || idx != 3 {
+		t.Fatalf("expected (proxy, 3) via GeoIP=us, got (%q, %d)", out, idx)
+	}
+	if resolveCalls.Load() != 1 {
+		t.Fatalf("expected ResolveDestIP to be called exactly once, got %d calls", resolveCalls.Load())
+	}
+
+	// 3. Direct DestIP matches Rule 2 (AllOf GeoIP + Not GeoSite@cn).
+	out, idx, _ = r.MatchWithDetail(Input{
+		Host:   "tut.by",
+		DestIP: netip.MustParseAddr("178.124.128.1"),
+	}, valid)
+	if out != "by-gw" || idx != 2 {
+		t.Fatalf("expected (by-gw, 2), got (%q, %d)", out, idx)
+	}
+
+	// 4. Not guard excludes google.cn from Rule 2 -> falls back to direct.
+	out, idx, _ = r.MatchWithDetail(Input{
+		Host:   "maps.google.cn",
+		DestIP: netip.MustParseAddr("5.255.255.70"),
+	}, valid)
+	if out != "direct" || idx != -1 {
+		t.Fatalf("expected (direct, -1) due to Not google@cn, got (%q, %d)", out, idx)
+	}
+
+	// 5. SetGeoMatcher works dynamically and in Graph DAGs too.
+	g := &Graph{
+		Entry: "geo-check",
+		Nodes: map[string]GraphNode{
+			"geo-check": {
+				Name: "geo-check",
+				Rules: []RuleSpec{
+					{GeoSite: []string{"youtube"}, Outbound: "proxy"},
+					{GeoIP: []string{"by"}, Outbound: "by-gw"},
+				},
+				Default: "direct",
+			},
+		},
+	}
+	if !g.NeedsDestIP() {
+		t.Fatal("expected Graph.NeedsDestIP() = true")
+	}
+	g.SetGeoMatcher(gm)
+	var gCalls atomic.Int32
+	hops, err := g.Resolve(Input{
+		Host: "portal.by",
+		ResolveDestIP: func() netip.Addr {
+			gCalls.Add(1)
+			return netip.MustParseAddr("178.124.128.1")
+		},
+	}, valid)
+	if err != nil {
+		t.Fatalf("Graph.Resolve: %v", err)
+	}
+	if !slices.Equal(hops, []string{"by-gw"}) || gCalls.Load() != 1 {
+		t.Fatalf("expected [by-gw] with 1 resolve call, got %v (%d calls)", hops, gCalls.Load())
 	}
 }

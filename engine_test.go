@@ -11,7 +11,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +23,7 @@ import (
 
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/chaos"
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/router"
@@ -1352,5 +1357,268 @@ func TestBuiltinDirectImplicitInOutboundsAndRouteGroups(t *testing.T) {
 	exp := eng.ExplainRoute(router.Input{Host: "example.ru"})
 	if exp.TargetOutbound != "direct" || exp.MatchedRuleGroup != "RU-Direct" {
 		t.Fatalf("expected direct via RU-Direct, got %+v", exp)
+	}
+}
+
+func serveCustomUDPDNS(pc net.PacketConn, records map[string][4]byte, queryCount *atomic.Int32) {
+	buf := make([]byte, 512)
+	for {
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		req := buf[:n]
+		idx := 12
+		var labels []string
+		for idx < len(req) && req[idx] != 0 {
+			l := int(req[idx])
+			idx++
+			if idx+l > len(req) {
+				break
+			}
+			labels = append(labels, strings.ToLower(string(req[idx:idx+l])))
+			idx += l
+		}
+		if idx+5 > len(req) {
+			continue
+		}
+		qEnd := idx + 5
+		qtype := binary.BigEndian.Uint16(req[idx+1 : idx+3])
+		if queryCount != nil && qtype == 1 {
+			queryCount.Add(1)
+		}
+
+		qname := strings.Join(labels, ".")
+		ip4, found := records[qname]
+
+		resp := make([]byte, 0, qEnd+16)
+		resp = append(resp, req[:2]...)
+		resp = append(resp, 0x81, 0x80)
+		resp = append(resp, req[4:6]...)
+		if qtype == 1 && found {
+			resp = append(resp, 0x00, 0x01)
+		} else {
+			resp = append(resp, 0x00, 0x00)
+		}
+		resp = append(resp, 0x00, 0x00, 0x00, 0x00)
+		resp = append(resp, req[12:qEnd]...)
+		if qtype == 1 && found {
+			resp = append(resp, 0xC0, 0x0C)
+			resp = append(resp, 0x00, 0x01, 0x00, 0x01)
+			resp = append(resp, 0x00, 0x00, 0x00, 0x3C)
+			resp = append(resp, 0x00, 0x04)
+			resp = append(resp, ip4[:]...)
+		}
+		_, _ = pc.WriteTo(resp, addr)
+	}
+}
+
+func TestEngineGeoIPGeoSiteLazyDNSAndExplainRoute(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok:"+r.Host+r.URL.Path)
+	}))
+	defer target.Close()
+	targetURL, _ := url.Parse(target.URL)
+
+	var dnsAQueries atomic.Int32
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket DNS: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+	go serveCustomUDPDNS(pc, map[string][4]byte{
+		"by.service.example":          {178, 124, 128, 10},
+		"uncached-by.service.example": {178, 124, 128, 11},
+		"priv.service.example":        {127, 0, 0, 1},
+		"us.service.example":          {8, 8, 8, 8},
+		"www.youtube.com":             {142, 250, 1, 1},
+	}, &dnsAQueries)
+
+	geoDir := t.TempDir()
+	geoIPFile := filepath.Join(geoDir, "by.cidr")
+	if err := os.WriteFile(geoIPFile, []byte("by:178.124.0.0/16\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile geoip: %v", err)
+	}
+
+	var byHits, proxyHits, directHits atomic.Int32
+	reg := trectacore.DefaultRegistry()
+	reg.Register("mock-out", func(spec transport.Spec) (transport.Dialer, error) {
+		return &probeFuncDialer{fn: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			switch spec.Name {
+			case "by-out":
+				byHits.Add(1)
+			case "proxy-out":
+				proxyHits.Add(1)
+			case "direct":
+				directHits.Add(1)
+			}
+			var nd net.Dialer
+			return nd.DialContext(ctx, network, targetURL.Host)
+		}}, nil
+	})
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.DNS = trectacore.DNSConfig{
+		DefaultUpstreams: []string{"udp://" + pc.LocalAddr().String()},
+	}
+	cfg.Geo = trectacore.GeoConfig{
+		GeoIPPath: geoIPFile,
+	}
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "mock-out"},
+		{Name: "by-out", Type: "mock-out"},
+		{Name: "proxy-out", Type: "mock-out"},
+		{
+			Name: "geo-graph",
+			Type: "graph",
+			Graph: &trectacore.GraphConfig{
+				Entry: "start",
+				Nodes: map[string]trectacore.GraphNodeConfig{
+					"start": {
+						Rules: []trectacore.RouteConfig{
+							{Match: trectacore.MatchRule{GeoSite: []string{"github"}}, Outbound: "proxy-out"},
+							{Match: trectacore.MatchRule{GeoIP: []string{"by"}}, Outbound: "by-out"},
+						},
+						Default: "direct",
+					},
+				},
+			},
+		},
+	}
+	cfg.Routes = []trectacore.RouteConfig{
+		{Match: trectacore.MatchRule{Headers: map[string]string{"X-Use-Graph": "1"}}, Outbound: "geo-graph"},
+		{Match: trectacore.MatchRule{GeoSite: []string{"youtube"}}, Outbound: "proxy-out"},
+		{Match: trectacore.MatchRule{GeoIP: []string{"by"}}, Outbound: "by-out"},
+		{Match: trectacore.MatchRule{GeoIP: []string{"private"}}, Outbound: "direct"},
+	}
+	cfg.DefaultOutbound = "proxy-out"
+
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	if gs, ok := eng.GeoStats(); !ok || gs.GeoIPPrefixes == 0 || gs.GeoSiteCategories < 12 {
+		t.Fatalf("unexpected GeoStats: ok=%v stats=%+v", ok, gs)
+	}
+
+	// 1. GeoSite rule matches before GeoIP -> DNS must NOT be queried and ExplainRoute.DestIP is empty.
+	expYT := eng.ExplainRoute(router.Input{Host: "www.youtube.com"})
+	if expYT.TargetOutbound != "proxy-out" || expYT.MatchedRuleIndex != 1 || expYT.DestIP != "" {
+		t.Fatalf("unexpected youtube ExplainRoute: %+v", expYT)
+	}
+	if dnsAQueries.Load() != 0 {
+		t.Fatalf("expected 0 DNS queries when GeoSite matched before GeoIP, got %d", dnsAQueries.Load())
+	}
+
+	// 2. Live HTTP request matching GeoSite youtube -> proxy-out, still 0 DNS queries.
+	client := &http.Client{Transport: eng.RoundTripper()}
+	respYT, err := client.Get("http://www.youtube.com/watch")
+	if err != nil {
+		t.Fatalf("GET youtube failed: %v", err)
+	}
+	_ = respYT.Body.Close()
+	if proxyHits.Load() != 1 || dnsAQueries.Load() != 0 {
+		t.Fatalf("expected proxyHits=1 and 0 DNS queries, got proxyHits=%d dns=%d", proxyHits.Load(), dnsAQueries.Load())
+	}
+
+	// 3. ExplainRoute for by.service.example -> lazy DNS -> 178.124.128.10 -> geoip:by -> by-out.
+	expBY := eng.ExplainRoute(router.Input{Host: "by.service.example"})
+	if expBY.TargetOutbound != "by-out" || expBY.MatchedRuleIndex != 2 || expBY.DestIP != "178.124.128.10" {
+		t.Fatalf("unexpected BY ExplainRoute: %+v", expBY)
+	}
+	if dnsAQueries.Load() != 1 {
+		t.Fatalf("expected 1 DNS A query for by.service.example, got %d", dnsAQueries.Load())
+	}
+
+	// 4. Live HTTP request for by.service.example -> routes through by-out (cached DNS -> still 1 DNS query).
+	respBY, err := client.Get("http://by.service.example/info")
+	if err != nil {
+		t.Fatalf("GET by.service.example failed: %v", err)
+	}
+	_ = respBY.Body.Close()
+	if byHits.Load() != 1 || dnsAQueries.Load() != 1 {
+		t.Fatalf("expected byHits=1 and cached DNS=1, got byHits=%d dns=%d", byHits.Load(), dnsAQueries.Load())
+	}
+
+	// 5. Built-in geoip:private via lazy DNS -> 127.0.0.1 -> direct.
+	expPriv := eng.ExplainRoute(router.Input{Host: "priv.service.example"})
+	if expPriv.TargetOutbound != "direct" || expPriv.MatchedRuleIndex != 3 || expPriv.DestIP != "127.0.0.1" {
+		t.Fatalf("unexpected private ExplainRoute: %+v", expPriv)
+	}
+	respPriv, err := client.Get("http://priv.service.example/local")
+	if err != nil {
+		t.Fatalf("GET priv.service.example failed: %v", err)
+	}
+	_ = respPriv.Body.Close()
+	if directHits.Load() != 1 {
+		t.Fatalf("expected directHits=1, got %d", directHits.Load())
+	}
+
+	// 6. Unmatched GeoIP falls through to DefaultOutbound ("proxy-out") and still records DestIP in What-If.
+	expUS := eng.ExplainRoute(router.Input{Host: "us.service.example"})
+	if expUS.TargetOutbound != "proxy-out" || expUS.MatchedRuleIndex != -1 || expUS.MatchedSource != "default" || expUS.DestIP != "8.8.8.8" {
+		t.Fatalf("unexpected US ExplainRoute: %+v", expUS)
+	}
+
+	// 7. Graph outbound using GeoSite + GeoIP.
+	graphHdr := http.Header{"X-Use-Graph": []string{"1"}}
+	expGraph := eng.ExplainRoute(router.Input{Host: "api.github.com", Headers: graphHdr})
+	if expGraph.TargetOutbound != "geo-graph" || len(expGraph.GraphHops) != 1 || expGraph.GraphHops[0] != "proxy-out" {
+		t.Fatalf("unexpected geo-graph ExplainRoute: %+v", expGraph)
+	}
+	expGraphDirect := eng.ExplainRoute(router.Input{Host: "node.example", Headers: graphHdr, DestIP: netip.MustParseAddr("178.124.10.1")})
+	if expGraphDirect.TargetOutbound != "geo-graph" || len(expGraphDirect.GraphHops) != 1 || expGraphDirect.GraphHops[0] != "by-out" {
+		t.Fatalf("unexpected geo-graph IP ExplainRoute: %+v", expGraphDirect)
+	}
+
+	// 8. ResolveForGeoIP = false disables lazy DNS lookup for GeoIP rules.
+	falseVal := false
+	cfgNoResolve := *cfg
+	cfgNoResolve.Geo.ResolveForGeoIP = &falseVal
+	if err := eng.Reload(&cfgNoResolve); err != nil {
+		t.Fatalf("Reload ResolveForGeoIP=false: %v", err)
+	}
+	beforeQueries := dnsAQueries.Load()
+	expNoRes := eng.ExplainRoute(router.Input{Host: "uncached-by.service.example"})
+	if expNoRes.TargetOutbound != "proxy-out" || expNoRes.DestIP != "" || dnsAQueries.Load() != beforeQueries {
+		t.Fatalf("expected no DNS resolution when ResolveForGeoIP=false, got exp=%+v queriesBefore=%d queriesAfter=%d",
+			expNoRes, beforeQueries, dnsAQueries.Load())
+	}
+
+	// 9. WithGeoMatcher option overrides database cleanly.
+	customMatcher, err := geo.Load(geo.Options{DisableBuiltinFallback: true})
+	if err != nil {
+		t.Fatalf("geo.Load empty: %v", err)
+	}
+	engCustom, err := trectacore.New(trectacore.DefaultConfig(), trectacore.WithGeoMatcher(customMatcher))
+	if err != nil {
+		t.Fatalf("New WithGeoMatcher: %v", err)
+	}
+	defer func() { _ = engCustom.Shutdown(context.Background()) }()
+	if engCustom.GeoMatcher() != customMatcher {
+		t.Fatal("expected GeoMatcher() to return custom matcher injected via WithGeoMatcher")
+	}
+
+	// 10. Config validation and missing file errors.
+	badURLCfg := trectacore.DefaultConfig()
+	badURLCfg.Geo.GeoIPURL = "ftp://invalid.example/geoip.dat"
+	if err := badURLCfg.Validate(); err == nil {
+		t.Fatal("expected Validate() error for invalid geoip_url")
+	}
+	badSiteURLCfg := trectacore.DefaultConfig()
+	badSiteURLCfg.Geo.GeoSiteURL = "not-a-url"
+	if err := badSiteURLCfg.Validate(); err == nil {
+		t.Fatal("expected Validate() error for invalid geosite_url")
+	}
+	missingPathCfg := trectacore.DefaultConfig()
+	missingPathCfg.Geo.GeoIPPath = filepath.Join(geoDir, "does-not-exist.mmdb")
+	if _, err := trectacore.New(missingPathCfg); err == nil {
+		t.Fatal("expected New() error for missing geoip_path")
 	}
 }

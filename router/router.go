@@ -13,7 +13,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/process"
 )
@@ -48,6 +50,8 @@ type RuleSpec struct {
 	DomainSuffix   []string
 	DomainKeywords []string
 	DomainRegex    []string
+	GeoIP          []string
+	GeoSite        []string
 	DestCIDRs      []string
 	ClientCIDRs    []string
 	Ports          []uint16
@@ -70,18 +74,19 @@ type RuleSpec struct {
 
 // Input holds normalized attributes used for authorization and routing.
 type Input struct {
-	Subject  pipeline.Subject
-	Host     string
-	Port     uint16
-	Method   string
-	Protocol string
-	Network  string
-	DestIP   netip.Addr
-	URL      string
-	Path     string
-	Headers  http.Header
-	ClientIP netip.Addr
-	Process  process.Info
+	Subject       pipeline.Subject
+	Host          string
+	Port          uint16
+	Method        string
+	Protocol      string
+	Network       string
+	DestIP        netip.Addr
+	ResolveDestIP func() netip.Addr `json:"-" yaml:"-"`
+	URL           string
+	Path          string
+	Headers       http.Header
+	ClientIP      netip.Addr
+	Process       process.Info
 }
 
 // GraphNode represents a single routing decision node in a routing DAG.
@@ -97,7 +102,47 @@ type GraphNode struct {
 type Graph struct {
 	Entry       string
 	Nodes       map[string]GraphNode
+	Geo         geo.Matcher
+	geo         atomic.Pointer[geoHolder]
 	compileOnce sync.Once
+}
+
+// SetGeoMatcher attaches or replaces the geo.Matcher used when evaluating GeoIP
+// and GeoSite predicates inside g.
+func (g *Graph) SetGeoMatcher(m geo.Matcher) {
+	if g == nil {
+		return
+	}
+	if m == nil {
+		g.geo.Store(nil)
+		return
+	}
+	g.geo.Store(&geoHolder{m: m})
+}
+
+func (g *Graph) geoMatcher() geo.Matcher {
+	if g == nil {
+		return nil
+	}
+	if h := g.geo.Load(); h != nil {
+		return h.m
+	}
+	return g.Geo
+}
+
+// NeedsDestIP reports whether any rule in g references dest_cidrs or geoip.
+func (g *Graph) NeedsDestIP() bool {
+	if g == nil {
+		return false
+	}
+	for _, node := range g.Nodes {
+		for i := range node.Rules {
+			if ruleNeedsDestIP(node.Rules[i].compiled, &node.Rules[i]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Compile pre-compiles all node routing rules in g so subsequent Resolve calls
@@ -123,11 +168,16 @@ func (g *Graph) Compile() {
 	})
 }
 
+type geoHolder struct {
+	m geo.Matcher
+}
+
 // Router performs fast, immutable policy authorization and rule matching.
 type Router struct {
 	subjects        map[string]SubjectPolicy
 	rules           []RuleSpec
 	defaultOutbound string
+	geo             atomic.Pointer[geoHolder]
 }
 
 type compiledKV struct {
@@ -150,6 +200,8 @@ type compiledRule struct {
 	domainSuffix   []string
 	domainKeywords []string
 	domainRegex    []*regexp.Regexp
+	geoIP          []string
+	geoSite        []string
 	destCIDRs      []netip.Prefix
 	clientCIDRs    []netip.Prefix
 	ports          []uint16
@@ -168,6 +220,12 @@ type compiledRule struct {
 
 // New compiles subject policies and route rules into an immutable Router.
 func New(subjects []SubjectPolicy, rules []RuleSpec, defaultOutbound string) *Router {
+	return NewWithGeo(subjects, rules, defaultOutbound, nil)
+}
+
+// NewWithGeo compiles subject policies and route rules into an immutable Router
+// backed by geoMatcher for GeoIP and GeoSite predicates.
+func NewWithGeo(subjects []SubjectPolicy, rules []RuleSpec, defaultOutbound string, geoMatcher geo.Matcher) *Router {
 	if defaultOutbound == "" {
 		defaultOutbound = "direct"
 	}
@@ -192,6 +250,8 @@ func New(subjects []SubjectPolicy, rules []RuleSpec, defaultOutbound string) *Ro
 		rCopy.Networks = normalizeLower(r.Networks)
 		rCopy.ExactDomains = normalizeLower(r.ExactDomains)
 		rCopy.DomainSuffix = normalizePatterns(r.DomainSuffix)
+		rCopy.GeoIP = normalizeSimpleLower(r.GeoIP)
+		rCopy.GeoSite = normalizeSimpleLower(r.GeoSite)
 		rCopy.Ports = slices.Clone(r.Ports)
 		rCopy.PortRanges = slices.Clone(r.PortRanges)
 		rCopy.Methods = normalizeUpper(r.Methods)
@@ -199,11 +259,91 @@ func New(subjects []SubjectPolicy, rules []RuleSpec, defaultOutbound string) *Ro
 		compiled[i] = rCopy
 	}
 
-	return &Router{
+	r := &Router{
 		subjects:        subjMap,
 		rules:           compiled,
 		defaultOutbound: defaultOutbound,
 	}
+	r.SetGeoMatcher(geoMatcher)
+	return r
+}
+
+// SetGeoMatcher attaches or replaces the geo.Matcher used by r.
+func (r *Router) SetGeoMatcher(m geo.Matcher) {
+	if r == nil {
+		return
+	}
+	if m == nil {
+		r.geo.Store(nil)
+		return
+	}
+	r.geo.Store(&geoHolder{m: m})
+}
+
+func (r *Router) geoMatcher() geo.Matcher {
+	if r == nil {
+		return nil
+	}
+	if h := r.geo.Load(); h != nil {
+		return h.m
+	}
+	return nil
+}
+
+// NeedsDestIP reports whether any rule in r requires a destination IP
+// (via dest_cidrs or geoip predicates, including inside logical combinators).
+func (r *Router) NeedsDestIP() bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.rules {
+		if ruleNeedsDestIP(r.rules[i].compiled, &r.rules[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleNeedsDestIP(cr *compiledRule, r *RuleSpec) bool {
+	if cr != nil {
+		if len(cr.destCIDRs) > 0 || len(cr.geoIP) > 0 {
+			return true
+		}
+		for _, sub := range cr.allOf {
+			if ruleNeedsDestIP(sub, nil) {
+				return true
+			}
+		}
+		for _, sub := range cr.anyOf {
+			if ruleNeedsDestIP(sub, nil) {
+				return true
+			}
+		}
+		if cr.not != nil && ruleNeedsDestIP(cr.not, nil) {
+			return true
+		}
+		return false
+	}
+	if r == nil {
+		return false
+	}
+	if len(r.DestCIDRs) > 0 || len(r.GeoIP) > 0 {
+		return true
+	}
+	for i := range r.AllOf {
+		if ruleNeedsDestIP(nil, &r.AllOf[i]) {
+			return true
+		}
+	}
+	for i := range r.AnyOf {
+		if ruleNeedsDestIP(nil, &r.AnyOf[i]) {
+			return true
+		}
+	}
+	if r.Not != nil && ruleNeedsDestIP(nil, r.Not) {
+		return true
+	}
+	return false
 }
 
 func compileRule(r RuleSpec) *compiledRule {
@@ -219,6 +359,8 @@ func compileRule(r RuleSpec) *compiledRule {
 		domainSuffix:   normalizePatterns(r.DomainSuffix),
 		domainKeywords: normalizeSimpleLower(r.DomainKeywords),
 		domainRegex:    compileRegexes(r.DomainRegex),
+		geoIP:          normalizeSimpleLower(r.GeoIP),
+		geoSite:        normalizeSimpleLower(r.GeoSite),
 		destCIDRs:      compileCIDRs(r.DestCIDRs),
 		clientCIDRs:    compileCIDRs(r.ClientCIDRs),
 		ports:          slices.Clone(r.Ports),
@@ -314,6 +456,7 @@ func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (
 		return "direct", -1, "default"
 	}
 	ctx := prepareMatchInput(in)
+	ctx.geo = r.geoMatcher()
 
 	for i := range r.rules {
 		rule := &r.rules[i]
@@ -347,6 +490,7 @@ func (g *Graph) Resolve(in Input, validOutbounds map[string]struct{}) ([]string,
 	g.Compile()
 
 	ctx := prepareMatchInput(in)
+	ctx.geo = g.geoMatcher()
 	var visitedArr [8]string
 	visitedList := visitedArr[:0]
 	var visitedMap map[string]struct{}
@@ -427,28 +571,35 @@ func (g *Graph) Resolve(in Input, validOutbounds map[string]struct{}) ([]string,
 }
 
 type matchInput struct {
-	subjectID   string
-	subjectTags map[string]string
-	host        string
-	port        uint16
-	method      string
-	protocol    string
-	network     string
-	destIP      netip.Addr
-	clientIP    netip.Addr
-	rawURL      string
-	path        string
-	headers     http.Header
-	query       url.Values
-	queryParsed bool
-	procName    string
-	procPath    string
+	subjectID      string
+	subjectTags    map[string]string
+	host           string
+	port           uint16
+	method         string
+	protocol       string
+	network        string
+	destIP         netip.Addr
+	resolveDestIP  func() netip.Addr
+	destIPResolved bool
+	geo            geo.Matcher
+	clientIP       netip.Addr
+	rawURL         string
+	path           string
+	headers        http.Header
+	query          url.Values
+	queryParsed    bool
+	procName       string
+	procPath       string
 }
 
 func prepareMatchInput(in Input) matchInput {
 	destIP := in.DestIP
-	if destIP.IsValid() && destIP.Is4In6() {
-		destIP = destIP.Unmap()
+	destIPResolved := false
+	if destIP.IsValid() {
+		if destIP.Is4In6() {
+			destIP = destIP.Unmap()
+		}
+		destIPResolved = true
 	}
 	clientIP := in.ClientIP
 	if clientIP.IsValid() && clientIP.Is4In6() {
@@ -463,21 +614,38 @@ func prepareMatchInput(in Input) matchInput {
 	}
 
 	return matchInput{
-		subjectID:   in.Subject.ID,
-		subjectTags: in.Subject.Tags,
-		host:        normalizeHost(in.Host),
-		port:        in.Port,
-		method:      fastToUpperASCII(in.Method),
-		protocol:    fastToLowerTrimASCII(in.Protocol),
-		network:     fastToLowerTrimASCII(in.Network),
-		destIP:      destIP,
-		clientIP:    clientIP,
-		rawURL:      in.URL,
-		path:        path,
-		headers:     in.Headers,
-		procName:    fastToLowerASCII(in.Process.Name),
-		procPath:    in.Process.Path,
+		subjectID:      in.Subject.ID,
+		subjectTags:    in.Subject.Tags,
+		host:           normalizeHost(in.Host),
+		port:           in.Port,
+		method:         fastToUpperASCII(in.Method),
+		protocol:       fastToLowerTrimASCII(in.Protocol),
+		network:        fastToLowerTrimASCII(in.Network),
+		destIP:         destIP,
+		resolveDestIP:  in.ResolveDestIP,
+		destIPResolved: destIPResolved,
+		clientIP:       clientIP,
+		rawURL:         in.URL,
+		path:           path,
+		headers:        in.Headers,
+		procName:       fastToLowerASCII(in.Process.Name),
+		procPath:       in.Process.Path,
 	}
+}
+
+func (m *matchInput) getDestIP() netip.Addr {
+	if m.destIPResolved {
+		return m.destIP
+	}
+	m.destIPResolved = true
+	if m.resolveDestIP != nil {
+		ip := m.resolveDestIP()
+		if ip.IsValid() && ip.Is4In6() {
+			ip = ip.Unmap()
+		}
+		m.destIP = ip
+	}
+	return m.destIP
 }
 
 func fastToUpperASCII(s string) string {
@@ -587,8 +755,18 @@ func matchesCompiledRule(rule *compiledRule, in *matchInput) bool {
 			return false
 		}
 	}
-	if len(rule.destCIDRs) > 0 {
-		if !matchAnyCIDR(rule.destCIDRs, in.destIP) {
+	if len(rule.geoSite) > 0 {
+		if in.geo == nil || in.host == "" {
+			return false
+		}
+		matched := false
+		for _, cat := range rule.geoSite {
+			if in.geo.MatchGeoSite(cat, in.host) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
 	}
@@ -665,6 +843,30 @@ func matchesCompiledRule(rule *compiledRule, in *matchInput) bool {
 					break
 				}
 			} else if matchWildcard(lowerPath, pat.wildcard) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(rule.destCIDRs) > 0 {
+		if !matchAnyCIDR(rule.destCIDRs, in.getDestIP()) {
+			return false
+		}
+	}
+	if len(rule.geoIP) > 0 {
+		if in.geo == nil {
+			return false
+		}
+		destIP := in.getDestIP()
+		if !destIP.IsValid() {
+			return false
+		}
+		matched := false
+		for _, code := range rule.geoIP {
+			if in.geo.MatchGeoIP(code, destIP) {
 				matched = true
 				break
 			}
