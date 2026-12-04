@@ -269,14 +269,26 @@ func TestShadowsocksBaseDialerDialOnConnAndReplay(t *testing.T) {
 	}
 	_ = oc.Close()
 
-	// Replay filter unit check
-	sf := newSaltFilter(4)
-	salt := []byte("0123456789abcdef")
-	if !sf.Add(salt) {
-		t.Fatal("first salt add should succeed")
+	// Replay filter unit check (lazy allocation + ring eviction)
+	sf := newSaltFilter(3)
+	if sf.seen != nil || sf.ring != nil {
+		t.Fatal("expected lazy saltFilter initialization without pre-allocation")
 	}
-	if sf.Add(salt) {
-		t.Fatal("duplicate salt add should be rejected")
+	s1 := []byte("0123456789abcde1")
+	s2 := []byte("0123456789abcde2")
+	s3 := []byte("0123456789abcde3")
+	s4 := []byte("0123456789abcde4")
+	if !sf.Add(s1) || sf.Add(s1) || !sf.Add(s2) || !sf.Add(s3) {
+		t.Fatal("unexpected saltFilter add/duplicate behavior")
+	}
+	if sf.Add(s1) {
+		t.Fatal("s1 must still be rejected before eviction")
+	}
+	if !sf.Add(s4) {
+		t.Fatal("s4 must succeed and evict s1")
+	}
+	if !sf.Add(s1) {
+		t.Fatal("evicted s1 should be accepted once displaced by s4")
 	}
 }
 

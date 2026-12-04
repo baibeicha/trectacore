@@ -679,10 +679,11 @@ type saltFilter struct {
 }
 
 func newSaltFilter(max int) *saltFilter {
+	if max <= 0 {
+		max = 1
+	}
 	return &saltFilter{
-		max:  max,
-		ring: make([]string, max),
-		seen: make(map[string]struct{}, max),
+		max: max,
 	}
 }
 
@@ -690,13 +691,21 @@ func (f *saltFilter) Add(salt []byte) bool {
 	k := string(salt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.seen == nil {
+		initCap := min(f.max, 64)
+		f.seen = make(map[string]struct{}, initCap)
+		f.ring = make([]string, 0, initCap)
+	}
 	if _, exists := f.seen[k]; exists {
 		return false
 	}
-	if len(f.seen) >= f.max {
-		if old := f.ring[f.index]; old != "" {
-			delete(f.seen, old)
-		}
+	if len(f.ring) < f.max {
+		f.ring = append(f.ring, k)
+		f.seen[k] = struct{}{}
+		return true
+	}
+	if old := f.ring[f.index]; old != "" {
+		delete(f.seen, old)
 	}
 	f.ring[f.index] = k
 	f.seen[k] = struct{}{}
