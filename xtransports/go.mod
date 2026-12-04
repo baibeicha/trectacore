@@ -3,7 +3,7 @@ module github.com/baibeicha/trectacore/xtransports
 go 1.27.3
 
 require (
-	github.com/baibeicha/trectacore v0.1.0-b.1
+	github.com/baibeicha/trectacore v0.1.0-b.2
 	github.com/quic-go/quic-go v0.66.0
 	github.com/refraction-networking/utls v1.8.2
 	golang.org/x/crypto v0.59.0

@@ -3,7 +3,7 @@ module github.com/baibeicha/trectacore/tun
 go 1.27.3
 
 require (
-	github.com/baibeicha/trectacore v0.1.0-b.1
+	github.com/baibeicha/trectacore v0.1.0-b.2
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20261201175452-c6bccc065a70
