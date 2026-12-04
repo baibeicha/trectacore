@@ -3,12 +3,26 @@
 package tun
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
+
+const winCreateNoWindow uint32 = 0x08000000
+
+func hiddenCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: winCreateNoWindow,
+	}
+	return cmd
+}
 
 func configureDevice(ifname string, cfg Config) error {
 	prefix, err := netip.ParsePrefix(cfg.Addr)
@@ -119,7 +133,9 @@ func cleanupDevice(ifname string, cfg Config) {
 }
 
 func defaultWindowsGateway() (string, error) {
-	out, err := exec.Command("route", "print", "-4", "0.0.0.0").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := hiddenCommand(ctx, "route", "print", "-4", "0.0.0.0").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -158,7 +174,9 @@ func prefixMaskString(p netip.Prefix) string {
 }
 
 func runCmd(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := hiddenCommand(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %v: %w (%s)", name, args, err, strings.TrimSpace(string(out)))
 	}
