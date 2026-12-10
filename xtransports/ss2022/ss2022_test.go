@@ -29,14 +29,25 @@ func newMockSS2022Server(t *testing.T, method string, psk []byte) *mockSS2022Ser
 	t.Helper()
 	cspec := supportedCiphers[method]
 
-	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("tcp listen: %v", err)
+	var (
+		tcpLn net.Listener
+		udpPC net.PacketConn
+		err   error
+	)
+	for i := 0; i < 64; i++ {
+		udpPC, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		tcpLn, err = net.Listen("tcp", udpPC.LocalAddr().String())
+		if err == nil {
+			break
+		}
+		_ = udpPC.Close()
+		udpPC = nil
 	}
-	udpPC, err := net.ListenPacket("udp", tcpLn.Addr().String())
-	if err != nil {
-		_ = tcpLn.Close()
-		t.Fatalf("udp listen: %v", err)
+	if tcpLn == nil || udpPC == nil {
+		t.Fatalf("dual tcp+udp listen: %v", err)
 	}
 
 	s := &mockSS2022Server{

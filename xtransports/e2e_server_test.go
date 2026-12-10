@@ -66,19 +66,19 @@ func startE2ETCPEchoServer(t *testing.T) (string, *atomic.Int32, func()) {
 
 func reserveDualPort(t *testing.T) string {
 	t.Helper()
-	for i := 0; i < 20; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for i := 0; i < 64; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
 			continue
 		}
-		addr := ln.Addr().String()
-		pc, err := net.ListenPacket("udp", addr)
+		addr := pc.LocalAddr().String()
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			_ = ln.Close()
+			_ = pc.Close()
 			continue
 		}
-		_ = pc.Close()
 		_ = ln.Close()
+		_ = pc.Close()
 		return addr
 	}
 	t.Fatal("failed to reserve dual TCP+UDP port on 127.0.0.1")
