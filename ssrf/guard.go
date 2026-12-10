@@ -20,11 +20,12 @@ var (
 	v4ThisNetwork  = netip.MustParsePrefix("0.0.0.0/8")
 )
 
-// Policy defines which destination IP ranges are allowed or blocked.
+// Policy defines which destination IP ranges and ports are allowed or blocked.
 type Policy struct {
 	DenyPrivateNetworks bool
 	AllowCIDRs          []string
 	DenyCIDRs           []string
+	DenyPorts           []uint16
 }
 
 // Guard validates resolved IP addresses before and during socket connection setup.
@@ -32,6 +33,7 @@ type Guard struct {
 	denyPrivate bool
 	allow       []netip.Prefix
 	deny        []netip.Prefix
+	denyPorts   map[uint16]struct{}
 }
 
 // NewGuard compiles a Policy into an immutable SSRF Guard.
@@ -44,11 +46,42 @@ func NewGuard(p Policy) (*Guard, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ssrf: deny_cidrs: %w", err)
 	}
+	var denyPorts map[uint16]struct{}
+	if len(p.DenyPorts) > 0 {
+		denyPorts = make(map[uint16]struct{}, len(p.DenyPorts))
+		for _, port := range p.DenyPorts {
+			denyPorts[port] = struct{}{}
+		}
+	}
 	return &Guard{
 		denyPrivate: p.DenyPrivateNetworks,
 		allow:       allow,
 		deny:        deny,
+		denyPorts:   denyPorts,
 	}, nil
+}
+
+// HasDeniedPort reports whether port is explicitly blocked by policy.
+func (g *Guard) HasDeniedPort(port uint16) bool {
+	if g == nil || len(g.denyPorts) == 0 {
+		return false
+	}
+	_, blocked := g.denyPorts[port]
+	return blocked
+}
+
+// CheckAddrPort validates ap against denied destination ports and IP address rules.
+func (g *Guard) CheckAddrPort(ap netip.AddrPort) error {
+	if g == nil {
+		return nil
+	}
+	if !ap.IsValid() {
+		return fmt.Errorf("%w: invalid address:port", ErrBlocked)
+	}
+	if g.HasDeniedPort(ap.Port()) {
+		return fmt.Errorf("%w: port %d blocked by policy", ErrBlocked, ap.Port())
+	}
+	return g.CheckAddr(ap.Addr())
 }
 
 // CheckAddr validates addr against explicit deny/allow prefixes and private network rules.
@@ -89,7 +122,7 @@ func (g *Guard) DialerControl() func(network, address string, c syscall.RawConn)
 		if err != nil {
 			return fmt.Errorf("%w: cannot parse socket address %q: %v", ErrBlocked, address, err)
 		}
-		return g.CheckAddr(ap.Addr())
+		return g.CheckAddrPort(ap)
 	}
 }
 

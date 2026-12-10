@@ -6,10 +6,12 @@ package trectacore
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,6 +43,8 @@ type Config struct {
 	Version         int                  `json:"version" yaml:"version"`
 	Mode            string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "rule" (default) | "global" | "direct"
 	Listeners       []ListenerConfig     `json:"listeners" yaml:"listeners"`
+	ControlAPIAddr  string               `json:"control_api_addr,omitempty" yaml:"control_api_addr,omitempty"`
+	Egress          *EgressConfig        `json:"egress,omitempty" yaml:"egress,omitempty"`
 	DNS             DNSConfig            `json:"dns" yaml:"dns"`
 	Geo             GeoConfig            `json:"geo,omitempty" yaml:"geo,omitempty"`
 	SSRF            SSRFConfig           `json:"ssrf" yaml:"ssrf"`
@@ -142,11 +146,148 @@ type DNSRuleConfig struct {
 	Upstreams    []string `json:"upstreams" yaml:"upstreams"`
 }
 
-// ListenerConfig configures an inbound proxy listener.
+// ListenerConfig configures an inbound proxy or egress gateway listener.
 type ListenerConfig struct {
-	Name   string `json:"name" yaml:"name"`
-	Type   string `json:"type" yaml:"type"` // "mixed" | "http"
-	Listen string `json:"listen" yaml:"listen"`
+	Name           string                   `json:"name" yaml:"name"`
+	Type           string                   `json:"type" yaml:"type"` // "mixed" | "http" | "https-proxy" | "vless-reality" | "trojan" | "ss2022" | "reverse-egress"
+	Listen         string                   `json:"listen" yaml:"listen"`
+	Auth           *ListenerAuthConfig      `json:"auth,omitempty" yaml:"auth,omitempty"`
+	TLS            *ListenerTLSConfig       `json:"tls,omitempty" yaml:"tls,omitempty"`
+	ACME           *ACMEConfig              `json:"acme,omitempty" yaml:"acme,omitempty"`
+	Reality        *RealityConfig           `json:"reality,omitempty" yaml:"reality,omitempty"`
+	Fallback       *FallbackConfig          `json:"fallback,omitempty" yaml:"fallback,omitempty"`
+	Transport      *ListenerTransportConfig `json:"transport,omitempty" yaml:"transport,omitempty"`
+	Users          []ListenerUserConfig     `json:"users,omitempty" yaml:"users,omitempty"`
+	Method         string                   `json:"method,omitempty" yaml:"method,omitempty"`
+	PreSharedKey   string                   `json:"preshared_key,omitempty" yaml:"preshared_key,omitempty"`
+	Password       string                   `json:"password,omitempty" yaml:"password,omitempty"`
+	TrustProxyHdrs bool                     `json:"trust_proxy_headers,omitempty" yaml:"trust_proxy_headers,omitempty"`
+	Services       []EgressServiceConfig    `json:"services,omitempty" yaml:"services,omitempty"`
+	Egress         *EgressConfig            `json:"egress,omitempty" yaml:"egress,omitempty"`
+	Options        map[string]any           `json:"options,omitempty" yaml:"options,omitempty"`
+}
+
+// ListenerAuthConfig configures inbound authentication for proxy and egress listeners.
+type ListenerAuthConfig struct {
+	Required       bool                 `json:"required,omitempty" yaml:"required,omitempty"`
+	Mode           string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "any" | "basic" | "bearer" | "userpass" | "mtls" | "jwt" | "apikey"
+	Users          []ListenerUserConfig `json:"users,omitempty" yaml:"users,omitempty"`
+	Tokens         []string             `json:"tokens,omitempty" yaml:"tokens,omitempty"`
+	AllowAnonymous bool                 `json:"allow_anonymous,omitempty" yaml:"allow_anonymous,omitempty"`
+}
+
+// ListenerUserConfig defines one authorized client credential or identity on a listener.
+type ListenerUserConfig struct {
+	ID       string            `json:"id,omitempty" yaml:"id,omitempty"`
+	Username string            `json:"username,omitempty" yaml:"username,omitempty"`
+	Password string            `json:"password,omitempty" yaml:"password,omitempty"`
+	Token    string            `json:"token,omitempty" yaml:"token,omitempty"`
+	UUID     string            `json:"uuid,omitempty" yaml:"uuid,omitempty"`
+	Flow     string            `json:"flow,omitempty" yaml:"flow,omitempty"`
+	Role     string            `json:"role,omitempty" yaml:"role,omitempty"`
+	Tags     map[string]string `json:"tags,omitempty" yaml:"tags,omitempty"`
+}
+
+// ListenerTLSConfig configures server TLS termination and optional client mTLS verification.
+type ListenerTLSConfig struct {
+	Enabled           bool        `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	CertPath          string      `json:"cert_path,omitempty" yaml:"cert_path,omitempty"`
+	KeyPath           string      `json:"key_path,omitempty" yaml:"key_path,omitempty"`
+	CertPEM           string      `json:"cert_pem,omitempty" yaml:"cert_pem,omitempty"`
+	KeyPEM            string      `json:"key_pem,omitempty" yaml:"key_pem,omitempty"`
+	ClientCA          string      `json:"client_ca,omitempty" yaml:"client_ca,omitempty"`
+	ClientCAPEM       string      `json:"client_ca_pem,omitempty" yaml:"client_ca_pem,omitempty"`
+	RequireClientCert bool        `json:"require_client_cert,omitempty" yaml:"require_client_cert,omitempty"`
+	ServerName        string      `json:"server_name,omitempty" yaml:"server_name,omitempty"`
+	ALPN              []string    `json:"alpn,omitempty" yaml:"alpn,omitempty"`
+	MinVersion        string      `json:"min_version,omitempty" yaml:"min_version,omitempty"`
+	ACME              *ACMEConfig `json:"acme,omitempty" yaml:"acme,omitempty"`
+}
+
+// ACMEConfig configures automatic TLS certificate provisioning via ACME / Let's Encrypt.
+type ACMEConfig struct {
+	Enabled      bool     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Domains      []string `json:"domains,omitempty" yaml:"domains,omitempty"`
+	Email        string   `json:"email,omitempty" yaml:"email,omitempty"`
+	CacheDir     string   `json:"cache_dir,omitempty" yaml:"cache_dir,omitempty"`
+	DirectoryURL string   `json:"directory_url,omitempty" yaml:"directory_url,omitempty"`
+	Challenge    string   `json:"challenge,omitempty" yaml:"challenge,omitempty"` // "http-01" | "tls-alpn-01"
+	HTTPAddr     string   `json:"http_addr,omitempty" yaml:"http_addr,omitempty"`
+}
+
+// RealityConfig configures a VLESS+REALITY server inbound.
+type RealityConfig struct {
+	PrivateKey  string        `json:"private_key,omitempty" yaml:"private_key,omitempty"`
+	PublicKey   string        `json:"public_key,omitempty" yaml:"public_key,omitempty"`
+	ShortIDs    []string      `json:"short_ids,omitempty" yaml:"short_ids,omitempty"`
+	Dest        string        `json:"dest,omitempty" yaml:"dest,omitempty"`
+	ServerNames []string      `json:"server_names,omitempty" yaml:"server_names,omitempty"`
+	MaxTimeDiff time.Duration `json:"max_time_diff,omitempty" yaml:"max_time_diff,omitempty"`
+	UUIDs       []string      `json:"uuids,omitempty" yaml:"uuids,omitempty"`
+}
+
+// FallbackConfig configures anti-probing masquerade fallback behavior.
+type FallbackConfig struct {
+	Addr       string `json:"addr,omitempty" yaml:"addr,omitempty"`
+	RootDir    string `json:"root_dir,omitempty" yaml:"root_dir,omitempty"`
+	StaticHTML string `json:"static_html,omitempty" yaml:"static_html,omitempty"`
+	StatusCode int    `json:"status_code,omitempty" yaml:"status_code,omitempty"`
+	TLS        bool   `json:"tls,omitempty" yaml:"tls,omitempty"`
+	ServerName string `json:"server_name,omitempty" yaml:"server_name,omitempty"`
+}
+
+// ListenerTransportConfig configures underlying stream framing for an inbound listener.
+type ListenerTransportConfig struct {
+	Type       string            `json:"type,omitempty" yaml:"type,omitempty"` // "tcp" | "ws" | "xhttp"
+	Path       string            `json:"path,omitempty" yaml:"path,omitempty"`
+	HostHeader string            `json:"host_header,omitempty" yaml:"host_header,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+}
+
+// RateLimitConfig configures rate, concurrency, and bandwidth quotas.
+type RateLimitConfig struct {
+	RequestsPerSecond float64       `json:"requests_per_second,omitempty" yaml:"requests_per_second,omitempty"`
+	Burst             int           `json:"burst,omitempty" yaml:"burst,omitempty"`
+	MaxConcurrent     int           `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	BandwidthBytesPS  int64         `json:"bandwidth_bytes_per_sec,omitempty" yaml:"bandwidth_bytes_per_sec,omitempty"`
+	MonthlyQuotaBytes int64         `json:"monthly_quota_bytes,omitempty" yaml:"monthly_quota_bytes,omitempty"`
+	Window            time.Duration `json:"window,omitempty" yaml:"window,omitempty"`
+}
+
+// EgressServiceConfig configures a terminating reverse-egress upstream service with credential injection.
+type EgressServiceConfig struct {
+	Name               string            `json:"name" yaml:"name"`
+	PathPrefix         string            `json:"path_prefix,omitempty" yaml:"path_prefix,omitempty"`
+	HostHeader         string            `json:"host_header,omitempty" yaml:"host_header,omitempty"`
+	TargetBaseURL      string            `json:"target_base_url" yaml:"target_base_url"`
+	InjectHeaders      map[string]string `json:"inject_headers,omitempty" yaml:"inject_headers,omitempty"`
+	StripHeaders       []string          `json:"strip_headers,omitempty" yaml:"strip_headers,omitempty"`
+	MTLSClientCert     string            `json:"mtls_client_cert,omitempty" yaml:"mtls_client_cert,omitempty"`
+	MTLSClientKey      string            `json:"mtls_client_key,omitempty" yaml:"mtls_client_key,omitempty"`
+	MTLSCACert         string            `json:"mtls_ca_cert,omitempty" yaml:"mtls_ca_cert,omitempty"`
+	InsecureSkipVerify bool              `json:"insecure_skip_verify,omitempty" yaml:"insecure_skip_verify,omitempty"`
+	AllowedSubjects    []string          `json:"allowed_subjects,omitempty" yaml:"allowed_subjects,omitempty"`
+	RateLimit          *RateLimitConfig  `json:"rate_limit,omitempty" yaml:"rate_limit,omitempty"`
+	CacheTTL           time.Duration     `json:"cache_ttl,omitempty" yaml:"cache_ttl,omitempty"`
+}
+
+// EgressConfig configures corporate reverse-egress gateway dependencies and policies.
+type EgressConfig struct {
+	Services      []EgressServiceConfig `json:"services,omitempty" yaml:"services,omitempty"`
+	RedisAddr     string                `json:"redis_addr,omitempty" yaml:"redis_addr,omitempty"`
+	RedisPassword string                `json:"redis_password,omitempty" yaml:"redis_password,omitempty"`
+	RedisDB       int                   `json:"redis_db,omitempty" yaml:"redis_db,omitempty"`
+	VaultAddr     string                `json:"vault_addr,omitempty" yaml:"vault_addr,omitempty"`
+	VaultToken    string                `json:"vault_token,omitempty" yaml:"vault_token,omitempty"`
+	JWTIssuer     string                `json:"jwt_issuer,omitempty" yaml:"jwt_issuer,omitempty"`
+	JWTAudience   string                `json:"jwt_audience,omitempty" yaml:"jwt_audience,omitempty"`
+	JWTSecret     string                `json:"jwt_secret,omitempty" yaml:"jwt_secret,omitempty"`
+	JWKSURL       string                `json:"jwks_url,omitempty" yaml:"jwks_url,omitempty"`
+	APIKeys       map[string]string     `json:"api_keys,omitempty" yaml:"api_keys,omitempty"`
+	AuditEnabled  bool                  `json:"audit_enabled,omitempty" yaml:"audit_enabled,omitempty"`
+	AuditLogPath  string                `json:"audit_log_path,omitempty" yaml:"audit_log_path,omitempty"`
+	OTelEndpoint  string                `json:"otel_endpoint,omitempty" yaml:"otel_endpoint,omitempty"`
+	OTelService   string                `json:"otel_service,omitempty" yaml:"otel_service,omitempty"`
 }
 
 // SSRFConfig configures post-DNS socket address filtering.
@@ -154,6 +295,7 @@ type SSRFConfig struct {
 	DenyPrivateNetworks bool     `json:"deny_private_networks" yaml:"deny_private_networks"`
 	AllowCIDRs          []string `json:"allow_cidrs" yaml:"allow_cidrs"`
 	DenyCIDRs           []string `json:"deny_cidrs" yaml:"deny_cidrs"`
+	DenyPorts           []uint16 `json:"deny_ports,omitempty" yaml:"deny_ports,omitempty"`
 }
 
 // SubjectConfig defines zero-trust egress policy rules for an authenticated caller.
@@ -636,14 +778,27 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if addr := strings.TrimSpace(c.ControlAPIAddr); addr != "" {
+		if err := validateHostPort(addr); err != nil {
+			return fmt.Errorf("trectacore: control_api_addr %q is invalid: %w", c.ControlAPIAddr, err)
+		}
+	}
 	for i, ln := range c.Listeners {
 		if strings.TrimSpace(ln.Listen) == "" {
 			return fmt.Errorf("trectacore: listeners[%d] requires listen address", i)
 		}
-		switch strings.ToLower(ln.Type) {
-		case "", "mixed", "http":
+		switch strings.ToLower(strings.TrimSpace(ln.Type)) {
+		case "", "mixed", "http", "https", "https-proxy", "vless-reality", "reality", "trojan", "ss2022", "reverse-egress", "egress":
 		default:
 			return fmt.Errorf("trectacore: listeners[%d] has unsupported type %q", i, ln.Type)
+		}
+		if err := validateListenerConfig(i, ln); err != nil {
+			return err
+		}
+	}
+	if c.Egress != nil {
+		if err := validateEgressServices("egress.services", c.Egress.Services); err != nil {
+			return err
 		}
 	}
 
@@ -668,6 +823,70 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+func validateListenerConfig(idx int, ln ListenerConfig) error {
+	if ln.TLS != nil {
+		hasCertPath := strings.TrimSpace(ln.TLS.CertPath) != ""
+		hasKeyPath := strings.TrimSpace(ln.TLS.KeyPath) != ""
+		if hasCertPath != hasKeyPath {
+			return fmt.Errorf("trectacore: listeners[%d] tls.cert_path and tls.key_path must both be set", idx)
+		}
+		hasCertPEM := strings.TrimSpace(ln.TLS.CertPEM) != ""
+		hasKeyPEM := strings.TrimSpace(ln.TLS.KeyPEM) != ""
+		if hasCertPEM != hasKeyPEM {
+			return fmt.Errorf("trectacore: listeners[%d] tls.cert_pem and tls.key_pem must both be set", idx)
+		}
+	}
+	if ln.Reality != nil && ln.Reality.MaxTimeDiff < 0 {
+		return fmt.Errorf("trectacore: listeners[%d] reality.max_time_diff must be >= 0, got %s", idx, ln.Reality.MaxTimeDiff)
+	}
+	if ln.Fallback != nil && ln.Fallback.StatusCode < 0 {
+		return fmt.Errorf("trectacore: listeners[%d] fallback.status_code must be >= 0, got %d", idx, ln.Fallback.StatusCode)
+	}
+	if err := validateEgressServices(fmt.Sprintf("listeners[%d].services", idx), ln.Services); err != nil {
+		return err
+	}
+	if ln.Egress != nil {
+		if err := validateEgressServices(fmt.Sprintf("listeners[%d].egress.services", idx), ln.Egress.Services); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateEgressServices(prefix string, services []EgressServiceConfig) error {
+	for j, svc := range services {
+		if strings.TrimSpace(svc.Name) == "" {
+			return fmt.Errorf("trectacore: %s[%d] requires a non-empty name", prefix, j)
+		}
+		if strings.TrimSpace(svc.TargetBaseURL) == "" {
+			return fmt.Errorf("trectacore: %s[%d] (%q) requires target_base_url", prefix, j, svc.Name)
+		}
+		if err := validateHTTPURL(svc.TargetBaseURL); err != nil {
+			return fmt.Errorf("trectacore: %s[%d] (%q) has invalid target_base_url %q: %w", prefix, j, svc.Name, svc.TargetBaseURL, err)
+		}
+		hasCert := strings.TrimSpace(svc.MTLSClientCert) != ""
+		hasKey := strings.TrimSpace(svc.MTLSClientKey) != ""
+		if hasCert != hasKey {
+			return fmt.Errorf("trectacore: %s[%d] (%q) mtls_client_cert and mtls_client_key must both be set", prefix, j, svc.Name)
+		}
+	}
+	return nil
+}
+
+func validateHostPort(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if portStr == "" {
+		return errors.New("missing port")
+	}
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
+		return fmt.Errorf("invalid port %q: %w", portStr, err)
+	}
 	return nil
 }
 

@@ -88,11 +88,13 @@ func (c *PeekConn) CloseWrite() error {
 // Mixed is a one-port protocol multiplexer supporting HTTP/1.x, HTTP CONNECT,
 // unencrypted HTTP/2 (H2C), SOCKS4/4a, and SOCKS5 (TCP CONNECT & UDP ASSOCIATE).
 type Mixed struct {
-	Backend     Backend
-	H2CHandler  http.Handler
-	RequireAuth bool
-	SOCKS5Auth  func(username, password string) bool
-	ErrorLog    *log.Logger
+	Backend        Backend
+	H2CHandler     http.Handler
+	RequireAuth    bool
+	Auth           *Authenticator
+	TrustProxyHdrs bool
+	SOCKS5Auth     func(username, password string) bool
+	ErrorLog       *log.Logger
 
 	mu         sync.Mutex
 	listeners  map[net.Listener]struct{}
@@ -107,6 +109,23 @@ type Mixed struct {
 // NewMixed constructs a Mixed multiplexer backed by b.
 func NewMixed(b Backend) *Mixed {
 	return &Mixed{Backend: b}
+}
+
+// NewMixedFromSpec constructs a Mixed multiplexer configured from spec.
+func NewMixedFromSpec(spec Spec) (*Mixed, error) {
+	if spec.Backend == nil {
+		return nil, ErrNilBackend
+	}
+	auth, err := NewAuthenticator(spec.Auth, spec.Users)
+	if err != nil {
+		return nil, err
+	}
+	return &Mixed{
+		Backend:        spec.Backend,
+		RequireAuth:    auth.Required(),
+		Auth:           auth,
+		TrustProxyHdrs: spec.TrustProxyHdrs,
+	}, nil
 }
 
 // Serve accepts incoming connections on ln and dispatches each to ServeConn
@@ -163,7 +182,7 @@ func (m *Mixed) ensureServer() context.Context {
 	}
 	if m.chanLn == nil {
 		m.chanLn = newChanListener()
-		m.httpServer = m.newHTTPServer(m.Backend)
+		m.httpServer = m.newHTTPServer(m.httpHandler(m.Backend))
 		m.activeWg.Add(1)
 		go func(srv *http.Server, ln *chanListener) {
 			defer m.activeWg.Done()
@@ -271,6 +290,10 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 	switch first[0] {
 	case 0x04:
 		defer pc.Close()
+		if m.RequireAuth || (m.Auth != nil && m.Auth.Required()) {
+			_ = writeSOCKS4Reply(pc, socks4RepRejected, nil)
+			return errors.New("socks4: authentication required")
+		}
 		return m.serveSOCKS4(ctx, pc)
 	case 0x05:
 		defer pc.Close()
@@ -352,7 +375,7 @@ func (m *Mixed) serveHTTP(ctx context.Context, pc *PeekConn, isH2C bool) error {
 	if isH2C && m.H2CHandler != nil {
 		handler = m.H2CHandler
 	}
-	srv := m.newHTTPServer(handler)
+	srv := m.newHTTPServer(m.httpHandler(handler))
 	singleLn := newSingleConnListener(tc)
 	_ = srv.Serve(singleLn)
 
@@ -365,6 +388,27 @@ func (m *Mixed) serveHTTP(ctx context.Context, pc *PeekConn, isH2C bool) error {
 		<-tc.done
 		return ctx.Err()
 	}
+}
+
+func (m *Mixed) httpHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m.Auth != nil || m.RequireAuth {
+			subj, ok, err := m.Auth.authenticateHTTP(r, m.RequireAuth)
+			if !ok || err != nil {
+				w.Header().Set("Proxy-Authenticate", `Basic realm="trecta", Bearer realm="trecta"`)
+				http.Error(w, http.StatusText(http.StatusProxyAuthRequired), http.StatusProxyAuthRequired)
+				return
+			}
+			if hasSubjectData(subj) {
+				r = r.WithContext(WithSubject(r.Context(), subj))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hasSubjectData(s pipeline.Subject) bool {
+	return s.ID != "" || s.Profile != "" || s.Pool != "" || s.StickyKey != "" || s.AuthMethod != "" || len(s.Tags) > 0
 }
 
 var relayBufPool = sync.Pool{

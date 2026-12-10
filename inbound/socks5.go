@@ -115,11 +115,13 @@ func (m *Mixed) negotiateSOCKS5Auth(pc *PeekConn) (pipeline.Subject, error) {
 		}
 	}
 
+	requireAuth := m.RequireAuth || (m.Auth != nil && m.Auth.Required())
+
 	chosen := byte(socks5AuthNoAccept)
 	switch {
 	case hasUserPass:
 		chosen = socks5AuthUserPass
-	case hasNone && !m.RequireAuth:
+	case hasNone && !requireAuth:
 		chosen = socks5AuthNone
 	}
 
@@ -162,9 +164,27 @@ func (m *Mixed) readSOCKS5UserPass(pc *PeekConn) (pipeline.Subject, error) {
 
 	username := string(uname)
 	password := string(passwd)
-	if m.SOCKS5Auth != nil && !m.SOCKS5Auth(username, password) {
-		_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
-		return pipeline.Subject{}, errors.New("socks5: authentication failed")
+	if m.SOCKS5Auth != nil {
+		if !m.SOCKS5Auth(username, password) {
+			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
+			return pipeline.Subject{}, errors.New("socks5: authentication failed")
+		}
+		if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {
+			return pipeline.Subject{}, err
+		}
+		return pipeline.ParseUsernameRouting(username), nil
+	}
+
+	if m.Auth != nil || m.RequireAuth {
+		subj, ok := m.Auth.authenticateSOCKS5(username, password, m.RequireAuth)
+		if !ok {
+			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
+			return pipeline.Subject{}, errors.New("socks5: authentication failed")
+		}
+		if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {
+			return pipeline.Subject{}, err
+		}
+		return subj, nil
 	}
 
 	if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {

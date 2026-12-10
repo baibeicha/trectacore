@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +76,15 @@ func WithTransportRegistry(reg *transport.Registry) Option {
 	return func(e *Engine) {
 		if reg != nil {
 			e.registry = reg
+		}
+	}
+}
+
+// WithInboundRegistry overrides the default inbound registry used to build listeners.
+func WithInboundRegistry(reg *inbound.Registry) Option {
+	return func(e *Engine) {
+		if reg != nil {
+			e.inboundRegistry = reg
 		}
 	}
 }
@@ -308,17 +320,31 @@ func (cr *captureRing) find(id string) (mitm.Exchange, bool) {
 	return mitm.Exchange{}, false
 }
 
+type managedListener struct {
+	cfg      ListenerConfig
+	ln       net.Listener
+	srv      inbound.ListenerServer
+	stopping atomic.Bool
+}
+
+type activeListenerEntry struct {
+	ln      net.Listener
+	srv     inbound.ListenerServer
+	managed *managedListener
+}
+
 // Engine is the central trectacore runtime supporting in-process microservice
 // clients, embedded proxy servers, atomic config hot-reload, and live telemetry.
 type Engine struct {
-	registry   *transport.Registry
-	vcrStore   vcr.Store
-	mitmCA     *mitm.CA
-	geoMatcher geo.Matcher
-	state      atomic.Pointer[runtimeState]
-	ring     *pipeline.RingBuffer
-	captures *captureRing
-	hub      *pipeline.EventHub
+	registry        *transport.Registry
+	inboundRegistry *inbound.Registry
+	vcrStore        vcr.Store
+	mitmCA          *mitm.CA
+	geoMatcher      geo.Matcher
+	state           atomic.Pointer[runtimeState]
+	ring            *pipeline.RingBuffer
+	captures        *captureRing
+	hub             *pipeline.EventHub
 
 	activeConns   atomic.Int64
 	totalReqs     atomic.Int64
@@ -329,12 +355,17 @@ type Engine struct {
 	mode          atomic.Value // string (ModeRule | ModeGlobal | ModeDirect)
 	outboundStats sync.Map     // map[string]*outboundCounter
 
-	closed    atomic.Bool
-	mu        sync.Mutex
-	listeners []net.Listener
-	muxes     []*inbound.Mixed
-	wg        sync.WaitGroup
-	drainWG   sync.WaitGroup
+	closed           atomic.Bool
+	reloadMu         sync.Mutex
+	mu               sync.Mutex
+	activeListeners  []*activeListenerEntry
+	managedListeners []*managedListener
+	listenActive     bool
+	listenErrCh      chan error
+	listenCancel     context.CancelFunc
+	wg               sync.WaitGroup
+	drainWG          sync.WaitGroup
+	managedWG        sync.WaitGroup
 }
 
 // DefaultRegistry returns a transport.Registry pre-populated with built-in
@@ -351,16 +382,25 @@ func DefaultRegistry() *transport.Registry {
 	return reg
 }
 
+// DefaultInboundRegistry returns an inbound.Registry pre-populated with built-in
+// "mixed", "http", "https-proxy", "https", and "trojan" listener factories.
+func DefaultInboundRegistry() *inbound.Registry {
+	reg := inbound.NewRegistry()
+	trojan.RegisterInbound(reg)
+	return reg
+}
+
 // New validates cfg and constructs a ready-to-use Engine.
 func New(cfg *Config, opts ...Option) (*Engine, error) {
 	if cfg == nil {
 		cfg = DefaultConfig()
 	}
 	e := &Engine{
-		registry: DefaultRegistry(),
-		ring:     pipeline.NewRingBuffer(cfg.RingBufferSize),
-		captures: newCaptureRing(cfg.RingBufferSize),
-		hub:      pipeline.NewEventHub(),
+		registry:        DefaultRegistry(),
+		inboundRegistry: DefaultInboundRegistry(),
+		ring:            pipeline.NewRingBuffer(cfg.RingBufferSize),
+		captures:        newCaptureRing(cfg.RingBufferSize),
+		hub:             pipeline.NewEventHub(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -546,20 +586,41 @@ func (e *Engine) SetMITMCA(ca *mitm.CA) {
 }
 
 // Reload validates cfg and atomically swaps the active router, SSRF guard, and outbounds
-// without interrupting in-flight requests or connections.
+// without interrupting in-flight requests or connections. When ListenAndServe is active,
+// Reload also hot-reloads managed listeners in-place without dropping unchanged listeners.
 func (e *Engine) Reload(cfg *Config) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+
 	e.mu.Lock()
 	vcrStore := e.vcrStore
 	mitmCA := e.mitmCA
 	geoMatcher := e.geoMatcher
+	listenActive := e.listenActive
 	e.mu.Unlock()
+
 	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, geoMatcher, e.captures.push, e.dialerControl)
 	if err != nil {
 		return err
 	}
+
+	if listenActive {
+		if err := e.reconcileListeners(st.cfg.Listeners, st.guard); err != nil {
+			st.closeIdleTransports()
+			st.closeOutbounds()
+			if st.ownsVCRStore && st.vcrStore != nil {
+				_ = st.vcrStore.Close()
+			}
+			return err
+		}
+	}
+
 	if cfg.Mode != "" {
 		e.mode.Store(st.mode)
 	}
@@ -611,21 +672,32 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	}
 
 	e.mu.Lock()
-	listeners := append([]net.Listener(nil), e.listeners...)
-	muxes := append([]*inbound.Mixed(nil), e.muxes...)
-	e.listeners = nil
-	e.muxes = nil
+	entries := append([]*activeListenerEntry(nil), e.activeListeners...)
+	e.activeListeners = nil
+	e.managedListeners = nil
+	e.listenActive = false
+	cancel := e.listenCancel
+	e.listenCancel = nil
 	e.mu.Unlock()
 
-	var errs []error
-	for _, m := range muxes {
-		if err := m.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
-		}
+	if cancel != nil {
+		cancel()
 	}
-	for _, ln := range listeners {
-		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
+
+	var errs []error
+	for _, entry := range entries {
+		if entry.managed != nil {
+			entry.managed.stopping.Store(true)
+		}
+		if entry.srv != nil {
+			if err := entry.srv.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+				errs = append(errs, err)
+			}
+		}
+		if entry.ln != nil {
+			if err := entry.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
 		}
 	}
 
@@ -633,6 +705,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	go func() {
 		e.wg.Wait()
 		e.drainWG.Wait()
+		e.managedWG.Wait()
 		close(done)
 	}()
 
@@ -677,45 +750,274 @@ func (e *Engine) RoundTripper(opts ...ClientOption) http.RoundTripper {
 	return rt
 }
 
-// ListenAndServe starts all configured inbound proxy listeners and blocks until
-// ctx is canceled or a listener fails unexpectedly.
+// ListenerAddrs returns the addresses of all currently bound listeners.
+func (e *Engine) ListenerAddrs() []string {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	addrs := make([]string, 0, len(e.activeListeners))
+	for _, entry := range e.activeListeners {
+		if entry != nil && entry.ln != nil && entry.ln.Addr() != nil {
+			addrs = append(addrs, entry.ln.Addr().String())
+		}
+	}
+	return addrs
+}
+
+// ListenAndServe starts all configured inbound listeners and blocks until
+// ctx is canceled, Shutdown is called, or a listener fails unexpectedly.
 func (e *Engine) ListenAndServe(ctx context.Context) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+
+	e.reloadMu.Lock()
+	if e.closed.Load() {
+		e.reloadMu.Unlock()
+		return ErrEngineClosed
+	}
 	st := e.state.Load()
-	if len(st.cfg.Listeners) == 0 {
+	if st == nil || len(st.cfg.Listeners) == 0 {
+		e.reloadMu.Unlock()
 		return errors.New("trectacore: no listeners configured")
 	}
 
-	errCh := make(chan error, len(st.cfg.Listeners))
-	var serveWG sync.WaitGroup
-
-	for _, lcfg := range st.cfg.Listeners {
-		ln, err := net.Listen("tcp", lcfg.Listen)
-		if err != nil {
-			_ = e.Shutdown(context.Background())
-			return fmt.Errorf("trectacore: listen %s: %w", lcfg.Listen, err)
-		}
-		serveWG.Add(1)
-		go func(l net.Listener) {
-			defer serveWG.Done()
-			if err := e.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) && !e.closed.Load() {
-				errCh <- err
-			}
-		}(ln)
+	e.mu.Lock()
+	if e.listenActive {
+		e.mu.Unlock()
+		e.reloadMu.Unlock()
+		return errors.New("trectacore: ListenAndServe already running")
 	}
+	listenCtx, listenCancel := context.WithCancel(ctx)
+	errCh := make(chan error, 16)
+	e.listenActive = true
+	e.listenErrCh = errCh
+	e.listenCancel = listenCancel
+	e.mu.Unlock()
+
+	if err := e.reconcileListeners(st.cfg.Listeners, st.guard); err != nil {
+		e.reloadMu.Unlock()
+		_ = e.Shutdown(context.Background())
+		return err
+	}
+	e.reloadMu.Unlock()
 
 	select {
-	case <-ctx.Done():
+	case <-listenCtx.Done():
 		_ = e.Shutdown(context.Background())
-		serveWG.Wait()
+		e.managedWG.Wait()
 		return nil
 	case err := <-errCh:
 		_ = e.Shutdown(context.Background())
-		serveWG.Wait()
+		e.managedWG.Wait()
 		return err
 	}
+}
+
+func (e *Engine) buildInboundServer(cfg ListenerConfig, guard *ssrf.Guard) (inbound.ListenerServer, error) {
+	reg := e.inboundRegistry
+	if reg == nil {
+		reg = DefaultInboundRegistry()
+	}
+	return reg.Build(InboundSpec(cfg, e, guard))
+}
+
+func (e *Engine) removeActiveListener(target *activeListenerEntry) {
+	if target == nil {
+		return
+	}
+	e.mu.Lock()
+	for i, entry := range e.activeListeners {
+		if entry == target {
+			e.activeListeners = append(e.activeListeners[:i], e.activeListeners[i+1:]...)
+			break
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) launchManagedListener(ml *managedListener, errCh chan error) {
+	entry := &activeListenerEntry{
+		ln:      ml.ln,
+		srv:     ml.srv,
+		managed: ml,
+	}
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		_ = ml.ln.Close()
+		return
+	}
+	e.activeListeners = append(e.activeListeners, entry)
+	e.mu.Unlock()
+
+	e.managedWG.Add(1)
+	go func() {
+		defer e.managedWG.Done()
+		defer e.removeActiveListener(entry)
+		err := ml.srv.Serve(ml.ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) && !ml.stopping.Load() && !e.closed.Load() {
+			if errCh != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+		}
+	}()
+}
+
+func (e *Engine) reconcileListeners(newCfgs []ListenerConfig, guard *ssrf.Guard) error {
+	e.mu.Lock()
+	if e.closed.Load() || !e.listenActive {
+		e.mu.Unlock()
+		return nil
+	}
+	oldManaged := append([]*managedListener(nil), e.managedListeners...)
+	errCh := e.listenErrCh
+	e.mu.Unlock()
+
+	matchedOld := make([]bool, len(oldManaged))
+	kept := make([]*managedListener, len(newCfgs))
+	for i, ncfg := range newCfgs {
+		for j, oml := range oldManaged {
+			if !matchedOld[j] && oml.cfg.Listen == ncfg.Listen && reflect.DeepEqual(oml.cfg, ncfg) {
+				matchedOld[j] = true
+				kept[i] = oml
+				break
+			}
+		}
+	}
+
+	builtServers := make([]inbound.ListenerServer, len(newCfgs))
+	for i, ncfg := range newCfgs {
+		if kept[i] != nil {
+			continue
+		}
+		srv, err := e.buildInboundServer(ncfg, guard)
+		if err != nil {
+			return fmt.Errorf("trectacore: build listener %s (%s): %w", ncfg.Listen, ncfg.Type, err)
+		}
+		builtServers[i] = srv
+	}
+
+	var toRemove []*managedListener
+	releasingAddrs := make(map[string]int)
+	for j, oml := range oldManaged {
+		if !matchedOld[j] {
+			toRemove = append(toRemove, oml)
+			releasingAddrs[oml.cfg.Listen]++
+		}
+	}
+
+	// Pre-bind listeners for brand-new addresses before disrupting existing listeners.
+	boundListeners := make([]net.Listener, len(newCfgs))
+	closeUnlaunched := func() {
+		for _, ln := range boundListeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+	}
+
+	for i, ncfg := range newCfgs {
+		if kept[i] != nil || releasingAddrs[ncfg.Listen] > 0 {
+			continue
+		}
+		ln, err := net.Listen("tcp", ncfg.Listen)
+		if err != nil {
+			closeUnlaunched()
+			return fmt.Errorf("trectacore: listen %s: %w", ncfg.Listen, err)
+		}
+		boundListeners[i] = ln
+	}
+
+	// Gracefully shut down removed or changed listeners.
+	if len(toRemove) > 0 {
+		removeSet := make(map[*managedListener]struct{}, len(toRemove))
+		for _, oml := range toRemove {
+			removeSet[oml] = struct{}{}
+		}
+		e.mu.Lock()
+		filtered := e.activeListeners[:0]
+		for _, entry := range e.activeListeners {
+			if entry.managed != nil {
+				if _, removed := removeSet[entry.managed]; removed {
+					continue
+				}
+			}
+			filtered = append(filtered, entry)
+		}
+		e.activeListeners = filtered
+		e.mu.Unlock()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, oml := range toRemove {
+			oml.stopping.Store(true)
+			if oml.srv != nil {
+				_ = oml.srv.Shutdown(shutdownCtx)
+			}
+			if oml.ln != nil {
+				_ = oml.ln.Close()
+			}
+		}
+		cancel()
+	}
+
+	// Bind listeners that replaced an old listener on the same Listen address.
+	for i, ncfg := range newCfgs {
+		if kept[i] != nil || boundListeners[i] != nil {
+			continue
+		}
+		ln, err := net.Listen("tcp", ncfg.Listen)
+		if err != nil {
+			closeUnlaunched()
+			// Update managedListeners to reflect only the still-running kept listeners.
+			var surviving []*managedListener
+			for _, kl := range kept {
+				if kl != nil {
+					surviving = append(surviving, kl)
+				}
+			}
+			e.mu.Lock()
+			e.managedListeners = surviving
+			e.mu.Unlock()
+			return fmt.Errorf("trectacore: listen %s: %w", ncfg.Listen, err)
+		}
+		boundListeners[i] = ln
+	}
+
+	nextManaged := make([]*managedListener, len(newCfgs))
+	var toLaunch []*managedListener
+	for i, ncfg := range newCfgs {
+		if kept[i] != nil {
+			nextManaged[i] = kept[i]
+			continue
+		}
+		ml := &managedListener{
+			cfg: ncfg,
+			ln:  boundListeners[i],
+			srv: builtServers[i],
+		}
+		nextManaged[i] = ml
+		toLaunch = append(toLaunch, ml)
+	}
+
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		closeUnlaunched()
+		return ErrEngineClosed
+	}
+	e.managedListeners = nextManaged
+	e.mu.Unlock()
+
+	for _, ml := range toLaunch {
+		e.launchManagedListener(ml, errCh)
+	}
+	return nil
 }
 
 // Serve accepts proxy connections on ln using the one-port Mixed protocol
@@ -726,18 +1028,67 @@ func (e *Engine) Serve(ln net.Listener) error {
 		return ErrEngineClosed
 	}
 
-	mux := inbound.NewMixed(e)
+	var guard *ssrf.Guard
+	if st := e.state.Load(); st != nil {
+		guard = st.guard
+	}
 
+	var srv inbound.ListenerServer
+	if e.inboundRegistry != nil {
+		built, err := e.inboundRegistry.Build(InboundSpec(ListenerConfig{Type: "mixed"}, e, guard))
+		if err != nil {
+			return err
+		}
+		srv = built
+	} else {
+		srv = inbound.NewMixed(e)
+	}
+
+	entry := &activeListenerEntry{ln: ln, srv: srv}
 	e.mu.Lock()
 	if e.closed.Load() {
 		e.mu.Unlock()
 		return ErrEngineClosed
 	}
-	e.listeners = append(e.listeners, ln)
-	e.muxes = append(e.muxes, mux)
+	e.activeListeners = append(e.activeListeners, entry)
 	e.mu.Unlock()
+	defer e.removeActiveListener(entry)
 
-	err := mux.Serve(ln)
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// ServeListener builds a ListenerServer for cfg via inboundRegistry and serves
+// connections on ln until ln is closed or Shutdown is called.
+func (e *Engine) ServeListener(cfg ListenerConfig, ln net.Listener) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+
+	var guard *ssrf.Guard
+	if st := e.state.Load(); st != nil {
+		guard = st.guard
+	}
+
+	srv, err := e.buildInboundServer(cfg, guard)
+	if err != nil {
+		return err
+	}
+
+	entry := &activeListenerEntry{ln: ln, srv: srv}
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		return ErrEngineClosed
+	}
+	e.activeListeners = append(e.activeListeners, entry)
+	e.mu.Unlock()
+	defer e.removeActiveListener(entry)
+
+	err = srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
 	}
@@ -800,6 +1151,11 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	if err != nil {
 		e.recordBlocked(meta, outboundName, err)
 		return nil, err
+	}
+	if st.guard != nil && st.guard.HasDeniedPort(uint16(portNum)) {
+		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
+		e.recordBlocked(meta, outboundName, blockErr)
+		return nil, blockErr
 	}
 
 	if obCfg, ok := st.outboundCfgs[outboundName]; ok && strings.EqualFold(obCfg.Type, "direct") {
@@ -1110,6 +1466,11 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		rt.engine.recordBlocked(meta, outboundName, err)
 		return nil, err
 	}
+	if st.guard != nil && st.guard.HasDeniedPort(port) {
+		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, port)
+		rt.engine.recordBlocked(meta, outboundName, blockErr)
+		return nil, blockErr
+	}
 
 	baseRT := st.getOrCreateTransport(outboundName, dialer)
 
@@ -1151,7 +1512,7 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 
 	in := buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
-	_, outboundName, dialer, err := e.resolveOutbound(ctx, in)
+	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    network,
@@ -1167,6 +1528,11 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	if err != nil {
 		e.recordBlocked(meta, outboundName, err)
 		return nil, outboundName, err
+	}
+	if st.guard != nil && st.guard.HasDeniedPort(uint16(portNum)) {
+		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
+		e.recordBlocked(meta, outboundName, blockErr)
+		return nil, outboundName, blockErr
 	}
 
 	e.totalReqs.Add(1)
@@ -1270,7 +1636,10 @@ func (e *Engine) resolveOutbound(ctx context.Context, in router.Input) (*runtime
 }
 
 func (e *Engine) serveProxyHTTP(w http.ResponseWriter, r *http.Request) {
-	subj := subjectFromProxyRequest(r)
+	subj, ok := inbound.SubjectFromContext(r.Context())
+	if !ok {
+		subj = subjectFromProxyRequest(r)
+	}
 	if r.Method == http.MethodConnect {
 		e.handleConnect(w, r, subj)
 		return
@@ -1309,6 +1678,12 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 	if err != nil {
 		e.recordBlocked(meta, outboundName, err)
 		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if st.guard != nil && st.guard.HasDeniedPort(uint16(portNum)) {
+		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
+		e.recordBlocked(meta, outboundName, blockErr)
+		http.Error(w, blockErr.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -1476,6 +1851,198 @@ func (e *Engine) nextID() string {
 	return strconv.FormatUint(e.reqSeq.Add(1), 10)
 }
 
+// InboundSpec converts a ListenerConfig and runtime dependencies into an inbound.Spec.
+func InboundSpec(lcfg ListenerConfig, backend inbound.Backend, guard *ssrf.Guard) inbound.Spec {
+	spec := inbound.Spec{
+		Name:           lcfg.Name,
+		Type:           lcfg.Type,
+		Listen:         lcfg.Listen,
+		Backend:        backend,
+		Users:          toInboundUsers(lcfg.Users),
+		Method:         lcfg.Method,
+		PreSharedKey:   lcfg.PreSharedKey,
+		Password:       lcfg.Password,
+		TrustProxyHdrs: lcfg.TrustProxyHdrs,
+		Guard:          guard,
+		Options:        maps.Clone(lcfg.Options),
+	}
+	if lcfg.Auth != nil {
+		spec.Auth = &inbound.AuthSpec{
+			Required:       lcfg.Auth.Required,
+			Mode:           lcfg.Auth.Mode,
+			Users:          toInboundUsers(lcfg.Auth.Users),
+			Tokens:         slices.Clone(lcfg.Auth.Tokens),
+			AllowAnonymous: lcfg.Auth.AllowAnonymous,
+		}
+	}
+	if lcfg.TLS != nil {
+		spec.TLS = &inbound.TLSSpec{
+			Enabled:           lcfg.TLS.Enabled,
+			CertPath:          lcfg.TLS.CertPath,
+			KeyPath:           lcfg.TLS.KeyPath,
+			CertPEM:           lcfg.TLS.CertPEM,
+			KeyPEM:            lcfg.TLS.KeyPEM,
+			ClientCA:          lcfg.TLS.ClientCA,
+			ClientCAPEM:       lcfg.TLS.ClientCAPEM,
+			RequireClientCert: lcfg.TLS.RequireClientCert,
+			ServerName:        lcfg.TLS.ServerName,
+			ALPN:              slices.Clone(lcfg.TLS.ALPN),
+			MinVersion:        lcfg.TLS.MinVersion,
+			ACME:              toInboundACME(lcfg.TLS.ACME),
+		}
+	}
+	if lcfg.ACME != nil {
+		spec.ACME = toInboundACME(lcfg.ACME)
+	}
+	if lcfg.Reality != nil {
+		spec.Reality = &inbound.RealitySpec{
+			PrivateKey:  lcfg.Reality.PrivateKey,
+			PublicKey:   lcfg.Reality.PublicKey,
+			ShortIDs:    slices.Clone(lcfg.Reality.ShortIDs),
+			Dest:        lcfg.Reality.Dest,
+			ServerNames: slices.Clone(lcfg.Reality.ServerNames),
+			MaxTimeDiff: lcfg.Reality.MaxTimeDiff,
+			UUIDs:       slices.Clone(lcfg.Reality.UUIDs),
+		}
+	}
+	if lcfg.Fallback != nil {
+		spec.Fallback = &inbound.FallbackSpec{
+			Addr:       lcfg.Fallback.Addr,
+			RootDir:    lcfg.Fallback.RootDir,
+			StaticHTML: lcfg.Fallback.StaticHTML,
+			StatusCode: lcfg.Fallback.StatusCode,
+			TLS:        lcfg.Fallback.TLS,
+			ServerName: lcfg.Fallback.ServerName,
+		}
+	}
+	if lcfg.Transport != nil {
+		spec.Transport = &inbound.TransportSpec{
+			Type:       lcfg.Transport.Type,
+			Path:       lcfg.Transport.Path,
+			HostHeader: lcfg.Transport.HostHeader,
+			Headers:    maps.Clone(lcfg.Transport.Headers),
+		}
+	}
+	if len(lcfg.Services) > 0 {
+		spec.Services = toInboundEgressServices(lcfg.Services)
+	}
+	if lcfg.Egress != nil {
+		spec.Egress = toInboundEgress(lcfg.Egress)
+	}
+	return spec
+}
+
+func toInboundEgressServices(svcs []EgressServiceConfig) []inbound.EgressServiceSpec {
+	if len(svcs) == 0 {
+		return nil
+	}
+	out := make([]inbound.EgressServiceSpec, len(svcs))
+	for i, s := range svcs {
+		var rl *inbound.RateLimitSpec
+		if s.RateLimit != nil {
+			rl = &inbound.RateLimitSpec{
+				RequestsPerSecond: s.RateLimit.RequestsPerSecond,
+				Burst:             s.RateLimit.Burst,
+				MaxConcurrent:     s.RateLimit.MaxConcurrent,
+				BandwidthBytesPS:  s.RateLimit.BandwidthBytesPS,
+				MonthlyQuotaBytes: s.RateLimit.MonthlyQuotaBytes,
+				Window:            s.RateLimit.Window,
+			}
+		}
+		out[i] = inbound.EgressServiceSpec{
+			Name:               s.Name,
+			PathPrefix:         s.PathPrefix,
+			HostHeader:         s.HostHeader,
+			TargetBaseURL:      s.TargetBaseURL,
+			InjectHeaders:      maps.Clone(s.InjectHeaders),
+			StripHeaders:       slices.Clone(s.StripHeaders),
+			MTLSClientCert:     s.MTLSClientCert,
+			MTLSClientKey:      s.MTLSClientKey,
+			MTLSCACert:         s.MTLSCACert,
+			InsecureSkipVerify: s.InsecureSkipVerify,
+			AllowedSubjects:    slices.Clone(s.AllowedSubjects),
+			RateLimit:          rl,
+			CacheTTL:           s.CacheTTL,
+		}
+	}
+	return out
+}
+
+func toInboundEgress(ec *EgressConfig) *inbound.EgressSpec {
+	if ec == nil {
+		return nil
+	}
+	return &inbound.EgressSpec{
+		Services:      toInboundEgressServices(ec.Services),
+		RedisAddr:     ec.RedisAddr,
+		RedisPassword: ec.RedisPassword,
+		RedisDB:       ec.RedisDB,
+		VaultAddr:     ec.VaultAddr,
+		VaultToken:    ec.VaultToken,
+		JWTIssuer:     ec.JWTIssuer,
+		JWTAudience:   ec.JWTAudience,
+		JWTSecret:     ec.JWTSecret,
+		JWKSURL:       ec.JWKSURL,
+		APIKeys:       maps.Clone(ec.APIKeys),
+		AuditEnabled:  ec.AuditEnabled,
+		AuditLogPath:  ec.AuditLogPath,
+		OTelEndpoint:  ec.OTelEndpoint,
+		OTelService:   ec.OTelService,
+	}
+}
+
+func toInboundUsers(users []ListenerUserConfig) []inbound.UserSpec {
+	if len(users) == 0 {
+		return nil
+	}
+	out := make([]inbound.UserSpec, len(users))
+	for i, u := range users {
+		out[i] = inbound.UserSpec{
+			ID:       u.ID,
+			Username: u.Username,
+			Password: u.Password,
+			Token:    u.Token,
+			UUID:     u.UUID,
+			Flow:     u.Flow,
+			Role:     u.Role,
+			Tags:     maps.Clone(u.Tags),
+		}
+	}
+	return out
+}
+
+func toInboundACME(acme *ACMEConfig) *inbound.ACMESpec {
+	if acme == nil {
+		return nil
+	}
+	return &inbound.ACMESpec{
+		Enabled:      acme.Enabled,
+		Domains:      slices.Clone(acme.Domains),
+		Email:        acme.Email,
+		CacheDir:     acme.CacheDir,
+		DirectoryURL: acme.DirectoryURL,
+		Challenge:    acme.Challenge,
+		HTTPAddr:     acme.HTTPAddr,
+	}
+}
+
+func cloneConfigForHardening(cfg *Config) *Config {
+	if cfg == nil {
+		return nil
+	}
+	cloned := *cfg
+	cloned.Listeners = slices.Clone(cfg.Listeners)
+	cloned.SSRF.AllowCIDRs = slices.Clone(cfg.SSRF.AllowCIDRs)
+	cloned.SSRF.DenyCIDRs = slices.Clone(cfg.SSRF.DenyCIDRs)
+	cloned.SSRF.DenyPorts = slices.Clone(cfg.SSRF.DenyPorts)
+	cloned.DNS.DefaultUpstreams = slices.Clone(cfg.DNS.DefaultUpstreams)
+	cloned.DNS.Rules = slices.Clone(cfg.DNS.Rules)
+	cloned.Subjects = slices.Clone(cfg.Subjects)
+	cloned.Outbounds = slices.Clone(cfg.Outbounds)
+	cloned.Routes = slices.Clone(cfg.Routes)
+	return &cloned
+}
+
 // OutboundSpec converts an OutboundConfig and runtime dependencies into a transport.Spec.
 func OutboundSpec(
 	ob OutboundConfig,
@@ -1536,6 +2103,19 @@ func buildRuntimeState(
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	hasPublicListener := false
+	for _, ln := range cfg.Listeners {
+		if inbound.IsPublicListenerType(ln.Type) {
+			hasPublicListener = true
+			break
+		}
+	}
+	if hasPublicListener {
+		cfg = cloneConfigForHardening(cfg)
+		if err := HardenPublicServerConfig(cfg); err != nil {
+			return nil, err
+		}
+	}
 	mode, err := NormalizeMode(cfg.Mode)
 	if err != nil {
 		return nil, err
@@ -1545,6 +2125,7 @@ func buildRuntimeState(
 		DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
 		AllowCIDRs:          cfg.SSRF.AllowCIDRs,
 		DenyCIDRs:           cfg.SSRF.DenyCIDRs,
+		DenyPorts:           cfg.SSRF.DenyPorts,
 	})
 	if err != nil {
 		return nil, err
