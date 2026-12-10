@@ -6,6 +6,7 @@ package xtransports
 import (
 	"strings"
 
+	"github.com/baibeicha/trectacore/inbound"
 	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/transport/shadowsocks"
 	"github.com/baibeicha/trectacore/transport/vless"
@@ -45,4 +46,14 @@ func RegisterAll(reg *transport.Registry) {
 		}
 		return vless.NewFromSpec(spec)
 	})
+}
+
+// RegisterInboundAll registers Phase 3 extended inbound proxy servers
+// ("vless-reality"/"reality" and "ss2022"/"2022-blake3-*") into reg.
+func RegisterInboundAll(reg *inbound.Registry) {
+	if reg == nil {
+		return
+	}
+	reality.RegisterInbound(reg)
+	ss2022.RegisterInbound(reg)
 }
