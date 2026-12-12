@@ -1,6 +1,6 @@
 module github.com/baibeicha/trectacore/tun
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/baibeicha/trectacore v0.1.0-b.2
