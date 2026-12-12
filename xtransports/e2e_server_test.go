@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/ssrf"
 	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/transport/trojan"
@@ -132,7 +133,7 @@ func startEngineAndWait(t *testing.T, eng *trectacore.Engine, wantListeners int)
 // full E2E round-trips can traverse Engine's real hardened ssrf.Guard, router,
 // and outbound pipeline without touching the internet.
 func newRedirectingTransportRegistry(virtualTarget, localEchoAddr string) *transport.Registry {
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	reg.Register("direct", func(spec transport.Spec) (transport.Dialer, error) {
 		dd, err := transport.NewDirectDialer(transport.Spec{
 			LocalAddr: spec.LocalAddr,
@@ -239,7 +240,7 @@ func TestE2ERealityThroughEngine(t *testing.T) {
 			t.Fatalf("GenerateX25519Keypair: %v", err)
 		}
 
-		inReg := trectacore.DefaultInboundRegistry()
+		inReg := presets.DefaultInboundRegistry()
 		xtransports.RegisterInboundAll(inReg)
 
 		cfg := trectacore.DefaultConfig()
@@ -370,7 +371,7 @@ func TestE2ERealityThroughEngine(t *testing.T) {
 		}
 
 		const virtualEchoTarget = "93.184.216.34:80"
-		inReg := trectacore.DefaultInboundRegistry()
+		inReg := presets.DefaultInboundRegistry()
 		xtransports.RegisterInboundAll(inReg)
 		tReg := newRedirectingTransportRegistry(virtualEchoTarget, echoAddr)
 
@@ -463,7 +464,7 @@ func TestE2ETrojanAndSS2022ThroughEngine(t *testing.T) {
 		echoAddr, echoConns, stopEcho := startE2ETCPEchoServer(t)
 		defer stopEcho()
 
-		inReg := trectacore.DefaultInboundRegistry()
+		inReg := presets.DefaultInboundRegistry()
 		xtransports.RegisterInboundAll(inReg)
 
 		newTrojanCfg := func() *trectacore.Config {
@@ -649,7 +650,7 @@ func TestE2ETrojanAndSS2022ThroughEngine(t *testing.T) {
 		echoAddr, echoConns, stopEcho := startE2ETCPEchoServer(t)
 		defer stopEcho()
 
-		inReg := trectacore.DefaultInboundRegistry()
+		inReg := presets.DefaultInboundRegistry()
 		xtransports.RegisterInboundAll(inReg)
 
 		newSSCfg := func() *trectacore.Config {
