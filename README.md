@@ -6,7 +6,7 @@ Embeddable Go network proxy and egress routing engine (`Apache-2.0`) supporting 
 
 ## Installation
 
-Core module (Go 1.27+):
+Core module (Go 1.27.5+):
 
 ```bash
 go get github.com/baibeicha/trectacore@v0.1.0-b.1
@@ -33,15 +33,24 @@ import (
 	"net/http"
 
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
 func main() {
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg) // optional: register extended transports
 
+	inReg := presets.DefaultInboundRegistry()
+	xtransports.RegisterInboundAll(inReg) // optional: register extended inbound servers
+
 	cfg := trectacore.DefaultConfig()
-	engine, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	engine, err := trectacore.New(
+		cfg,
+		trectacore.WithTransportRegistry(reg),
+		trectacore.WithInboundRegistry(inReg),
+		presets.WithProcessAttribution(),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -60,11 +69,12 @@ func main() {
 
 ### In-Process and Listener Integration
 
-- `New(cfg *Config, opts ...Option) (*Engine, error)`: validates `cfg` and initializes the engine. Options: `WithTransportRegistry`, `WithVCRStore`, `WithMITMCA`.
+- `New(cfg *Config, opts ...Option) (*Engine, error)`: validates `cfg` and initializes the engine using `CoreRegistry()` (`direct`, `block`, `http`/`https`, `socks5`) and `CoreInboundRegistry()` (`mixed`, `http`, `https-proxy`, `https`) by default. Options: `WithTransportRegistry`, `WithInboundRegistry`, `WithVCRStore`, `WithMITMCA`, `WithGeoMatcher`, `WithProcessLookup`, `WithPolicyEnforcer`.
+- **Presets (`trectacore/presets`)**: optional full-featured registries and helpers (`DefaultRegistry` adding `trojan`, `vless`, `ssh`, `shadowsocks`/`ss`; `DefaultInboundRegistry` adding `trojan`; `WithProcessAttribution`; `EngineOptions`).
 - `RoundTripper(opts ...ClientOption) http.RoundTripper`: returns an `http.RoundTripper` enforcing routing, SSRF guard, MITM/VCR/Chaos middleware, and outbound pools. Supports `WithClientSubject`.
 - `Dialer(opts ...DialOption) *Dialer`: returns a dialer exposing `DialContext(ctx, network, addr)` (`WithDialSubject`, `WithContextSubject`).
 - `DialTarget` / `DialPacket` / `DialTargetPacket`: direct connection and UDP packet dialing for a `pipeline.Subject`.
-- `ListenAndServe(ctx)` / `Serve(ln)` / `ServeHTTP`: runs `mixed` (HTTP + SOCKS4/SOCKS5 TCP/UDP) and `http` inbound listeners.
+- `ListenAndServe(ctx)` / `Serve(ln)` / `ServeListener(cfg, ln)` / `ServeHTTP`: runs `mixed` (HTTP + SOCKS4/SOCKS5 TCP/UDP), `http`, `https-proxy`/`https` (HTTP/1.1 & HTTP/2 `CONNECT` with mTLS, ACME, and masquerade fallback), plus `trojan`, `vless-reality`, and `ss2022` inbound listeners with `TunnelRegistry` (`Engine.TunnelRegistry`, `Engine.RevokeTenant`) and Linux `splice(2)` zero-copy relay (`inbound.SpliceRelayChunked`).
 
 ### Lifecycle
 
@@ -85,26 +95,27 @@ func main() {
 
 ### Core Transports (`trectacore/transport`)
 
-Registered by `DefaultRegistry()`:
-
-- `direct`: direct socket dialer with `ssrf.Guard` and `Control` / `PacketControl` hooks.
-- `block`: rejects connections with `ErrOutboundBlocked`.
-- `http` / `https`: HTTP `CONNECT` proxy tunnel (with optional TLS and Basic/Bearer auth).
-- `socks5`: SOCKS5 TCP `CONNECT` and UDP `ASSOCIATE`.
-- `trojan`: Trojan over TLS or WebSocket (TCP and UDP).
-- `vless`: VLESS v0 (TCP and UDP) supporting `Transport` modes `tcp` (alias `raw`), `ws` (WebSocket), and `splithttp` (alias `xhttp`, POST/GET streaming), with optional TLS.
-- `shadowsocks` (alias `ss`): SIP002 AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`).
-- `ssh`: multiplexed SSH client with `known_hosts` verification and key/passphrase/password auth.
-- `chain`: sequential multi-hop proxy chaining via `OutboundConfig.Chain`.
-- `graph`: conditional multi-hop routing DAG (`GraphConfig`, `GraphNodeConfig`).
-- `pool`: load-balanced and health-checked outbound group (`PoolConfig`) supporting strategies `round-robin`, `least-latency`, `consistent-hash`, `sticky-session`, `select`, `url-test`, and `fallback`, plus dynamic `GroupFilterConfig`.
+- **Core (`trectacore.CoreRegistry()`)**:
+  - `direct`: direct socket dialer with `ssrf.Guard`, `Control` / `PacketControl` hooks, and Linux `IP_BIND_ADDRESS_NO_PORT` / `IP_FREEBIND` local bind + `SO_REUSEPORT` (`ListenConfigWithReusePort`).
+  - `block`: rejects connections with `ErrOutboundBlocked`.
+  - `http` / `https`: HTTP `CONNECT` proxy tunnel (with optional TLS and Basic/Bearer auth).
+  - `socks5`: SOCKS5 TCP `CONNECT` and UDP `ASSOCIATE`.
+- **Presets (`presets.DefaultRegistry()`)**: adds built-in DPI-evasion and tunnel transports:
+  - `trojan`: Trojan over TLS or WebSocket (TCP and UDP outbound + `trojan.RegisterInbound` server with masquerade fallback).
+  - `vless`: VLESS v0 (TCP and UDP) supporting `Transport` modes `tcp` (alias `raw`), `ws` (WebSocket), and `splithttp` (alias `xhttp`, POST/GET streaming), with optional TLS.
+  - `shadowsocks` (alias `ss`): SIP002 AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`).
+  - `ssh`: multiplexed SSH client with `known_hosts` verification and key/passphrase/password auth.
+- **Orchestration**:
+  - `chain`: sequential multi-hop proxy chaining via `OutboundConfig.Chain`.
+  - `graph`: conditional multi-hop routing DAG (`GraphConfig`, `GraphNodeConfig`).
+  - `pool`: load-balanced and health-checked outbound group (`PoolConfig`) supporting strategies `round-robin`, `least-latency`, `consistent-hash`, `sticky-session`, `select`, `url-test`, and `fallback`, plus dynamic `GroupFilterConfig`.
 
 ### Extended Transports (`trectacore/xtransports`)
 
-Registered via `xtransports.RegisterAll(reg)`:
+Registered via `xtransports.RegisterAll(reg)` (outbounds) and `xtransports.RegisterInboundAll(inReg)` (inbounds):
 
-- `vless-reality`: VLESS with REALITY and `uTLS` fingerprint spoofing (`PublicKey`, `ShortID`, `Fingerprint`). When `xtransports.RegisterAll` is used, `vless` automatically dispatches to `vless-reality` if `PublicKey` or `Fingerprint` is set.
-- `ss2022`: Shadowsocks 2022 (`2022-blake3-*` methods). When `xtransports.RegisterAll` is used, `shadowsocks`/`ss` automatically dispatches `2022-blake3-*` methods to `ss2022`.
+- `vless-reality`: VLESS with REALITY and `uTLS` fingerprint spoofing (`PublicKey`, `ShortID`, `Fingerprint`), plus `xtransports/reality` inbound server (`reality.RegisterInbound`). When `xtransports.RegisterAll` is used, `vless` automatically dispatches to `vless-reality` if `PublicKey` or `Fingerprint` is set.
+- `ss2022`: Shadowsocks 2022 (`2022-blake3-*` methods) outbound and inbound server (`ss2022.RegisterInbound` with multi-user PSK and UDP replay protection). When `xtransports.RegisterAll` is used, `shadowsocks`/`ss` automatically dispatches `2022-blake3-*` methods to `ss2022`.
 - `wireguard`: userspace WireGuard over gVisor `netstack` with anti-loop socket `Control`.
 - `masque`: HTTP/3 `CONNECT`, RFC 9298 `CONNECT-UDP`, and RFC 9484 `CONNECT-IP` over QUIC (`quic-go`).
 
@@ -118,8 +129,8 @@ Registered via `xtransports.RegisterAll(reg)`:
   - `(*Config).EffectiveRoutes()`: flattens explicit `Routes` followed by enabled `RouteGroups`, returning rules and source group names.
   - `(*Config).ApplyRuleProfile(profileName)`: applies a named `RuleProfileConfig` to the `Config`.
 - **Nested Pool DAG**: pools can reference other pools as members; `Config.Validate()` performs topological cycle detection (`validatePoolCycles`) and rejects circular dependencies.
-- **Zero-Trust Policies (`SubjectConfig` / `router.SubjectPolicy`)**: per-caller `AllowDomains`, `AllowPorts`, and `AllowMethods` evaluated before routing.
-- **SSRF Protection (`SSRFConfig`)**: `DenyPrivateNetworks` (enabled in `DefaultConfig()`), `AllowCIDRs`, and `DenyCIDRs` enforced at `net.Dialer.Control` / `PacketControl` after DNS resolution to prevent DNS rebinding and internal network access.
+- **Zero-Trust Policies (`SubjectConfig` / `router.SubjectPolicy` / `TargetPolicyEnforcer`)**: per-caller `AllowDomains`, `AllowPorts`, and `AllowMethods` evaluated before routing, plus pluggable `WithPolicyEnforcer` (`CheckTarget`, `ResolveEgressIP`).
+- **SSRF Protection (`SSRFConfig`)**: `DenyPrivateNetworks` (enabled in `DefaultConfig()`), `AllowCIDRs`, `DenyCIDRs`, and `DenyPorts` enforced via `ssrf.Guard.DialerControl()` and `ssrf.Guard.PacketControl()` after DNS resolution (plus `HardenPublicServerConfig` / `inbound.HardenSSRFPolicy` for public servers) to prevent DNS rebinding and internal network access.
 
 ## TUN, MITM, VCR, Chaos, and DNS
 
@@ -134,11 +145,11 @@ Bridges OS TUN packets through a gVisor TCP/IP stack (`NewStack`) and `FakeIPPoo
 
 ### MITM (`trectacore/mitm`)
 
-On-the-fly leaf TLS certificate generation and `CONNECT` interception (`MITMConfig`, `mitm.CA`, `mitm.Interceptor`) with `BypassDomains`, `BypassSuffixes`, `MaxCaptureBytes`, and in-memory exchange capture (`Engine.CapturedExchanges`, `Engine.CaptureByID`).
+On-the-fly leaf TLS certificate generation, per-tenant intermediate CA minting (`CA.CertForTenantHost`), and `CONNECT` interception (`MITMConfig`, `mitm.CA`, `mitm.Interceptor`) with `BypassDomains`, `BypassSuffixes`, `MaxCaptureBytes`, streaming body hooks (`WrapRequestBody`, `WrapResponseBody`), and in-memory exchange capture (`Engine.CapturedExchanges`, `Engine.CaptureByID`).
 
 ### VCR (`trectacore/vcr`)
 
-HTTP recording and deterministic offline replay (`VCRConfig` modes `off`, `record`, `replay`, `auto`), persistent JSON storage (`DBPath` / `JSONPath`), custom `vcr.Store` injection (`WithVCRStore`), and cURL / HAR 1.2 export.
+HTTP recording and deterministic offline replay (`VCRConfig` modes `off`, `record`, `replay`, `auto`), persistent JSON storage (`DBPath` / `JSONPath`), custom `vcr.Store` injection (`WithVCRStore`), secret-redacting wrapper (`vcr.RedactingStore`), and cURL / HAR 1.2 export.
 
 ### Chaos (`trectacore/chaos`)
 
@@ -146,7 +157,7 @@ Fault-injection middleware (`chaos.Policy`, `chaos.Rule`) for HTTP `RoundTripper
 
 ### DNS (`trectacore/dns`)
 
-Pure-stdlib `SplitResolver` (`DNSConfig`, `DNSRuleConfig`) supporting UDP, TCP, DoT, DoH (RFC 8484 POST/GET), and system resolution, with domain-suffix routing, TTL caching (`MinTTL`/`MaxTTL`), and singleflight deduplication.
+Pure-stdlib `SplitResolver` (`DNSConfig`, `DNSRuleConfig`) supporting UDP, TCP, DoT, DoH (RFC 8484 POST/GET), and system resolution, with domain-suffix routing, bounded LRU + negative TTL caching (`MinTTL`/`MaxTTL`/`NegativeTTL`/`MaxCacheEntries`), per-domain query budgets (`PerDomainMaxQueries`/`PerDomainWindow`), `OnResolvedIP` hook, and singleflight deduplication.
 
 ## License
 

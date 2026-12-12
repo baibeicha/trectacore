@@ -2,7 +2,7 @@
 
 `import "github.com/baibeicha/trectacore/dns"`
 
-Пакет `dns` реализует split-DNS резолвер на стандартной библиотеке Go с поддержкой UDP, TCP, DNS-over-TLS (DoT), DNS-over-HTTPS (DoH RFC 8484) и системного резолвера, с TTL-кэшированием и дедупликацией одновременных запросов (singleflight).
+Пакет `dns` реализует split-DNS резолвер на стандартной библиотеке Go с поддержкой UDP, TCP, DNS-over-TLS (DoT), DNS-over-HTTPS (DoH RFC 8484) и системного резолвера, с ограниченным LRU-кэшем и negative-кэшированием по TTL, квотами на домен, хуком `OnResolvedIP` и дедупликацией одновременных запросов (singleflight).
 
 ## Переменные
 
@@ -12,6 +12,7 @@ var (
 	ErrUnsupportedNetwork = errors.New("dns: unsupported network")
 	ErrNoUpstreams        = errors.New("dns: no upstreams configured")
 	ErrNameNotFound       = errors.New("dns: name not found")
+	ErrRateLimited        = errors.New("dns: per-domain query budget exceeded")
 )
 ```
 
@@ -19,6 +20,7 @@ var (
 - `ErrUnsupportedNetwork`: Возвращается для сетей, отличных от `ip`, `ip4`, `ip6`.
 - `ErrNoUpstreams`: Возвращается, если не настроены upstream-резолверы.
 - `ErrNameNotFound`: Возвращается при ответе NXDOMAIN или отсутствии записей.
+- `ErrRateLimited`: Возвращается при превышении квоты запросов на домен в окне (`PerDomainMaxQueries` / `PerDomainWindow`).
 
 ## Типы
 
@@ -47,20 +49,30 @@ type Rule struct {
 
 ```go
 type Config struct {
-	DefaultUpstreams []string
-	Rules            []Rule
-	MinTTL           time.Duration
-	MaxTTL           time.Duration
-	QueryTimeout     time.Duration
-	DoHUseGET        bool
-	Dialer           func(ctx context.Context, network, addr string) (net.Conn, error)
-	TLSConfig        *tls.Config
-	HTTPClient       *http.Client
-	Now              func() time.Time
+	DefaultUpstreams    []string
+	Rules               []Rule
+	MinTTL              time.Duration
+	MaxTTL              time.Duration
+	NegativeTTL         time.Duration
+	MaxCacheEntries     int
+	PerDomainMaxQueries int
+	PerDomainWindow     time.Duration
+	QueryTimeout        time.Duration
+	DoHUseGET           bool
+	Dialer              func(ctx context.Context, network, addr string) (net.Conn, error)
+	TLSConfig           *tls.Config
+	HTTPClient          *http.Client
+	Now                 func() time.Time
+	OnResolvedIP        func(domain string, ip netip.Addr) error
 }
 ```
 
 Конфигурирует `SplitResolver`. Строки upstream поддерживают `"system"`, `"udp://..."`, `"tcp://..."`, `"tls://..."` (DoT), `"https://..."` (DoH) или `host:port` (по умолчанию UDP).
+
+- `NegativeTTL`: Время жизни кэша для отрицательных ответов (`ErrNameNotFound`, по умолчанию 10s).
+- `MaxCacheEntries`: Максимальное число записей в LRU-кэше (по умолчанию 8192).
+- `PerDomainMaxQueries` / `PerDomainWindow`: Квота запросов на домен (окно по умолчанию 1m; при `PerDomainMaxQueries <= 0` ограничение отключено).
+- `OnResolvedIP`: Опциональный хук, вызываемый для каждого разрешённого IP до возврата и кэширования (например, для проверки SSRF).
 
 ### `SplitResolver`
 
@@ -78,7 +90,7 @@ type SplitResolver struct {
 func NewSplitResolver(cfg Config) (*SplitResolver, error)
 ```
 
-Создаёт `SplitResolver` из `cfg`. По умолчанию `DefaultUpstreams` = `["system"]`, `MinTTL` = 1s, `MaxTTL` = 1h, `QueryTimeout` = 5s.
+Создаёт `SplitResolver` из `cfg`. По умолчанию `DefaultUpstreams` = `["system"]`, `MinTTL` = 1s, `MaxTTL` = 1h, `NegativeTTL` = 10s, `MaxCacheEntries` = 8192, `PerDomainWindow` = 1m, `QueryTimeout` = 5s.
 
 #### `(*SplitResolver).LookupIP`
 

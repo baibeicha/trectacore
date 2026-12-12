@@ -56,6 +56,14 @@ func (ca *CA) CertForHost(host string) (*tls.Certificate, error)
 
 Возвращает листовой TLS-сертификат для `host`, используя LRU-кэш (1024 записи, TTL 12 часов) и singleflight-дедупликацию.
 
+#### `(*CA).CertForTenantHost`
+
+```go
+func (ca *CA) CertForTenantHost(tenantID, host string) (*tls.Certificate, error)
+```
+
+Выпускает или переиспользует промежуточный CA для конкретного арендатора `tenantID` (LRU-кэш на 256 арендаторов, срок действия 7 дней), подписанный `ca`, и возвращает листовой TLS-сертификат для `host` с промежуточным сертификатом в цепочке. При пустом `tenantID` делегирует в `CertForHost`.
+
 ### `Exchange`
 
 ```go
@@ -81,17 +89,19 @@ type Exchange struct {
 
 ```go
 type Config struct {
-	CA              *CA
-	BypassDomains   []string
-	BypassSuffixes  []string
-	MaxCaptureBytes int
-	IdleTimeout     time.Duration
-	EnableHTTP2     bool
-	OnExchange      func(Exchange)
+	CA               *CA
+	BypassDomains    []string
+	BypassSuffixes   []string
+	MaxCaptureBytes  int
+	IdleTimeout      time.Duration
+	EnableHTTP2      bool
+	OnExchange       func(Exchange)
+	WrapRequestBody  func(req *http.Request, body io.ReadCloser) (io.ReadCloser, error)
+	WrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
 }
 ```
 
-Конфигурирует `Interceptor`.
+Конфигурирует `Interceptor`. Хуки `WrapRequestBody` и `WrapResponseBody` позволяют выполнять потоковую инспекцию или трансформацию тел запросов и ответов без полной буферизации в RAM.
 
 ### `Interceptor`
 

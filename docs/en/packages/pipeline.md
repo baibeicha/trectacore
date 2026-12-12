@@ -156,6 +156,14 @@ func (h *EventHub) Publish(ev TrafficEvent)
 
 Sends `ev` to all active subscribers, dropping for slow consumers so data paths never stall.
 
+#### `(*EventHub).Dropped`
+
+```go
+func (h *EventHub) Dropped() uint64
+```
+
+Returns the cumulative count of events dropped due to full subscriber channels.
+
 #### `(*EventHub).Close`
 
 ```go

@@ -104,6 +104,20 @@ Thread-safe persistent `Store` backed by an atomically written JSON file.
 - `NewJSONFileStore(path string) (*JSONFileStore, error)`
 - `Save`, `Find`, `List`, `Clear`, `Close`
 
+### `RedactingStore`
+
+```go
+type RedactingStore struct {
+	// unexported fields
+}
+```
+
+Wraps a `vcr.Store` and redacts sensitive HTTP headers (such as `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, and headers containing `token`/`secret`/`password`/`credential`) as well as registered secret substrings with `"[REDACTED]"` before persisting any `Interaction`.
+
+- `NewRedactingStore(inner Store, extraSecrets ...string) *RedactingStore`: Wraps `inner` and registers optional `extraSecrets`.
+- `(*RedactingStore).AddSecrets(secrets ...string)`: Thread-safely registers additional secret substrings to scrub from URLs, headers, and bodies before `Save`.
+- `Save`, `Find`, `List`, `Clear`, `Close`
+
 ## Functions
 
 ### `WithSubject` / `SubjectFromContext`

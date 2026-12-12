@@ -104,6 +104,20 @@ type JSONFileStore struct {
 - `NewJSONFileStore(path string) (*JSONFileStore, error)`
 - `Save`, `Find`, `List`, `Clear`, `Close`
 
+### `RedactingStore`
+
+```go
+type RedactingStore struct {
+	// unexported fields
+}
+```
+
+Оборачивает `vcr.Store` и заменяет чувствительные HTTP-заголовки (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` и заголовки, содержащие `token`/`secret`/`password`/`credential`), а также зарегистрированные секретные подстроки на `"[REDACTED]"` перед сохранением `Interaction`.
+
+- `NewRedactingStore(inner Store, extraSecrets ...string) *RedactingStore`: Оборачивает `inner` и регистрирует опциональные `extraSecrets`.
+- `(*RedactingStore).AddSecrets(secrets ...string)`: Потокобезопасно добавляет дополнительные секретные подстроки для очистки URL, заголовков и тел запросов/ответов перед `Save`.
+- `Save`, `Find`, `List`, `Clear`, `Close`
+
 ## Функции
 
 ### `WithSubject` / `SubjectFromContext`

@@ -56,6 +56,14 @@ func (ca *CA) CertForHost(host string) (*tls.Certificate, error)
 
 Returns a leaf TLS certificate for `host`, using an LRU cache (1024 entries, 12h TTL) and singleflight deduplication.
 
+#### `(*CA).CertForTenantHost`
+
+```go
+func (ca *CA) CertForTenantHost(tenantID, host string) (*tls.Certificate, error)
+```
+
+Mints or reuses a per-tenant intermediate CA (LRU cache of 256 tenants, 7-day validity) signed by `ca`, and returns a leaf TLS certificate for `host` with the tenant intermediate certificate included in the chain. Falls back to `CertForHost` if `tenantID` is empty.
+
 ### `Exchange`
 
 ```go
@@ -81,17 +89,19 @@ Represents a single decrypted HTTP request/response pair observed by the MITM in
 
 ```go
 type Config struct {
-	CA              *CA
-	BypassDomains   []string
-	BypassSuffixes  []string
-	MaxCaptureBytes int
-	IdleTimeout     time.Duration
-	EnableHTTP2     bool
-	OnExchange      func(Exchange)
+	CA               *CA
+	BypassDomains    []string
+	BypassSuffixes   []string
+	MaxCaptureBytes  int
+	IdleTimeout      time.Duration
+	EnableHTTP2      bool
+	OnExchange       func(Exchange)
+	WrapRequestBody  func(req *http.Request, body io.ReadCloser) (io.ReadCloser, error)
+	WrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
 }
 ```
 
-Configures an `Interceptor`.
+Configures an `Interceptor`. `WrapRequestBody` and `WrapResponseBody` allow streaming inspection or transformation of HTTP bodies without full-body RAM buffering.
 
 ### `Interceptor`
 

@@ -97,7 +97,7 @@ type DirectDialer struct {
 }
 ```
 
-Устанавливает прямые соединения к целевым хостам с применением политик SSRF.
+Устанавливает прямые соединения к целевым хостам с применением политик SSRF. На Linux при заданном `LocalAddr` устанавливает сокет-опции `IP_BIND_ADDRESS_NO_PORT` и `IP_FREEBIND` через `Control` для предотвращения исчерпания эфемерных портов и привязки к плавающим/нелокальным egress IP.
 
 - `NewDirectDialer(spec Spec) (*DirectDialer, error)`
 - `(*DirectDialer).DialContext(ctx context.Context, network, addr string) (net.Conn, error)`
@@ -126,3 +126,13 @@ type Registry struct {
 - `NewRegistry() *Registry`: Создаёт реестр с предзарегистрированными `"direct"` и `"block"`.
 - `(*Registry).Register(typ string, f Factory)`: Регистрирует фабрику транспорта под именем `typ`.
 - `(*Registry).Build(spec Spec) (Dialer, error)`: Создаёт `Dialer` по `spec.Type`.
+
+## Функции
+
+### `ListenConfigWithReusePort`
+
+```go
+func ListenConfigWithReusePort() net.ListenConfig
+```
+
+Возвращает `net.ListenConfig` с включённым `SO_REUSEPORT` на Linux (на других платформах возвращает стандартный `net.ListenConfig`).

@@ -23,14 +23,16 @@ type Policy struct {
 	DenyPrivateNetworks bool
 	AllowCIDRs          []string
 	DenyCIDRs           []string
+	DenyPorts           []uint16
 }
 ```
 
-Defines which destination IP ranges are allowed or blocked.
+Defines which destination IP ranges and ports are allowed or blocked.
 
 - `DenyPrivateNetworks` (`bool`): Blocks loopback, private, link-local unicast/multicast, multicast, interface-local multicast, unspecified, CGNAT (`100.64.0.0/10`), reserved IPv4 (`240.0.0.0/4`), IPv4 "this network" (`0.0.0.0/8`), and IPv6 unique local (`fc00::/7`) addresses.
 - `AllowCIDRs` (`[]string`): CIDR prefixes explicitly permitted even if `DenyPrivateNetworks` is enabled.
 - `DenyCIDRs` (`[]string`): CIDR prefixes explicitly blocked. Evaluated before `AllowCIDRs`.
+- `DenyPorts` (`[]uint16`): Destination TCP/UDP ports explicitly blocked by policy (e.g., SMTP or amplification ports).
 
 ### `Guard`
 
@@ -49,6 +51,22 @@ func NewGuard(p Policy) (*Guard, error)
 ```
 
 Compiles a `Policy` into an immutable SSRF `Guard`. Returns an error if any CIDR in `AllowCIDRs` or `DenyCIDRs` fails to parse.
+
+#### `(*Guard).HasDeniedPort`
+
+```go
+func (g *Guard) HasDeniedPort(port uint16) bool
+```
+
+Reports whether `port` is explicitly blocked by `DenyPorts`.
+
+#### `(*Guard).CheckAddrPort`
+
+```go
+func (g *Guard) CheckAddrPort(ap netip.AddrPort) error
+```
+
+Validates `ap` against denied destination ports (`HasDeniedPort`) and IP address rules (`CheckAddr`).
 
 #### `(*Guard).CheckAddr`
 
@@ -70,7 +88,15 @@ Evaluation order:
 func (g *Guard) DialerControl() func(network, address string, c syscall.RawConn) error
 ```
 
-Returns a `net.Dialer.Control` hook that inspects the resolved destination socket address immediately prior to `connect(2)`, stopping DNS rebinding. Returns `nil` if `g` is `nil`.
+Returns a `net.Dialer.Control` hook that inspects the resolved destination socket address immediately prior to `connect(2)` via `CheckAddrPort`, stopping DNS rebinding. Returns `nil` if `g` is `nil`.
+
+#### `(*Guard).PacketControl`
+
+```go
+func (g *Guard) PacketControl() func(network, address string, c syscall.RawConn) error
+```
+
+Returns a socket `Control` hook that validates UDP socket addresses against the SSRF policy via `CheckAddrPort`. Returns `nil` if `g` is `nil`.
 
 ## Usage Example
 

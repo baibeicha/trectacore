@@ -74,6 +74,18 @@ type RuleSpec struct {
 
 Связывает предикаты сопоставления (включая логические комбинаторы `AllOf`, `AnyOf`, `Not`) с целевым `Outbound` и опциональным переходом к узлу DAG `Next`.
 
+### `ProcessInfo`
+
+```go
+type ProcessInfo struct {
+	PID  uint32
+	Name string
+	Path string
+}
+```
+
+Описывает процесс ОС, владеющий сетевым сокетом.
+
 ### `Input`
 
 ```go
@@ -90,7 +102,7 @@ type Input struct {
 	Path          string
 	Headers       http.Header
 	ClientIP      netip.Addr
-	Process       process.Info
+	Process       ProcessInfo
 }
 ```
 
@@ -223,7 +235,7 @@ func (r *Router) Match(in Input, validOutbounds map[string]struct{}) string
 #### `(*Router).MatchWithDetail`
 
 ```go
-func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (outbound string, ruleIdx int)
+func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (outbound string, ruleIdx int, source string)
 ```
 
-Возвращает имя выбранного исходящего подключения и индекс сработавшего правила (`-1`, если сработал маршрут по умолчанию).
+Возвращает имя выбранного исходящего подключения, индекс сработавшего правила (`-1`, если правило не совпало) и источник решения (`"rule"`, `"subject_pool"` или `"default"`).

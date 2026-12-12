@@ -74,6 +74,18 @@ type RuleSpec struct {
 
 Pairs matching predicates (including boolean combinators `AllOf`, `AnyOf`, `Not`) with a target `Outbound` name and optional `Next` DAG node transition.
 
+### `ProcessInfo`
+
+```go
+type ProcessInfo struct {
+	PID  uint32
+	Name string
+	Path string
+}
+```
+
+Describes the OS process owning a network socket.
+
 ### `Input`
 
 ```go
@@ -90,7 +102,7 @@ type Input struct {
 	Path          string
 	Headers       http.Header
 	ClientIP      netip.Addr
-	Process       process.Info
+	Process       ProcessInfo
 }
 ```
 
@@ -223,7 +235,7 @@ Returns the selected outbound name for `in`, falling back to `defaultOutbound`.
 #### `(*Router).MatchWithDetail`
 
 ```go
-func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (outbound string, ruleIdx int)
+func (r *Router) MatchWithDetail(in Input, validOutbounds map[string]struct{}) (outbound string, ruleIdx int, source string)
 ```
 
-Returns the selected outbound name and the matched rule index (`-1` if default).
+Returns the matched outbound name, the 0-based rule index (`-1` if no rule matched), and the decision source (`"rule"`, `"subject_pool"`, or `"default"`).

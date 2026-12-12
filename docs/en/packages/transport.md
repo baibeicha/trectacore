@@ -97,7 +97,7 @@ type DirectDialer struct {
 }
 ```
 
-Connects directly to target hosts while enforcing SSRF policies.
+Connects directly to target hosts while enforcing SSRF policies. On Linux, when `LocalAddr` is configured, it sets `IP_BIND_ADDRESS_NO_PORT` and `IP_FREEBIND` via socket `Control` to avoid ephemeral port exhaustion and allow binding to non-local/floating egress IPs.
 
 - `NewDirectDialer(spec Spec) (*DirectDialer, error)`
 - `(*DirectDialer).DialContext(ctx context.Context, network, addr string) (net.Conn, error)`
@@ -126,3 +126,13 @@ Maps transport type names to `Factory` functions.
 - `NewRegistry() *Registry`: Initializes a registry pre-populated with `"direct"` and `"block"`.
 - `(*Registry).Register(typ string, f Factory)`: Registers a transport factory under `typ`.
 - `(*Registry).Build(spec Spec) (Dialer, error)`: Builds a `Dialer` from `spec.Type`.
+
+## Functions
+
+### `ListenConfigWithReusePort`
+
+```go
+func ListenConfigWithReusePort() net.ListenConfig
+```
+
+Returns a `net.ListenConfig` with `SO_REUSEPORT` enabled on Linux (returns a default `net.ListenConfig` on other platforms).
