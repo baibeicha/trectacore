@@ -31,9 +31,11 @@ type Spec struct {
 	Method         string
 	PreSharedKey   string
 	Password       string
-	TrustProxyHdrs bool
-	Guard          *ssrf.Guard
-	Services       []EgressServiceSpec
+	TrustProxyHdrs       bool
+	AllowLegacyProtocols bool
+	Guard                *ssrf.Guard
+	Tunnels              *TunnelRegistry
+	Services             []EgressServiceSpec
 	Egress         *EgressSpec
 	Options        map[string]any
 }

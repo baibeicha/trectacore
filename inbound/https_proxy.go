@@ -2,8 +2,10 @@ package inbound
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +40,7 @@ type HTTPSProxyConfig struct {
 	ACME      *ACMESpec
 	Fallback  *FallbackSpec
 	Transport *TransportSpec
+	Tunnels   *TunnelRegistry
 	ErrorLog  *log.Logger
 }
 
@@ -52,6 +55,7 @@ type HTTPSProxy struct {
 	transport *TransportSpec
 	fallback  http.Handler
 	fbTransp  *http.Transport
+	tunnels   *TunnelRegistry
 	errorLog  *log.Logger
 
 	mu         sync.Mutex
@@ -74,6 +78,7 @@ func NewHTTPSProxyFromSpec(spec Spec) (*HTTPSProxy, error) {
 		ACME:      spec.ACME,
 		Fallback:  spec.Fallback,
 		Transport: spec.Transport,
+		Tunnels:   spec.Tunnels,
 	})
 }
 
@@ -110,6 +115,11 @@ func NewHTTPSProxy(cfg HTTPSProxyConfig) (*HTTPSProxy, error) {
 		transportCopy = &cp
 	}
 
+	tunnels := cfg.Tunnels
+	if tunnels == nil {
+		tunnels = NewTunnelRegistry()
+	}
+
 	p := &HTTPSProxy{
 		backend:   cfg.Backend,
 		auth:      auth,
@@ -119,6 +129,7 @@ func NewHTTPSProxy(cfg HTTPSProxyConfig) (*HTTPSProxy, error) {
 		transport: transportCopy,
 		fallback:  fallbackHandler,
 		fbTransp:  fbTransport,
+		tunnels:   tunnels,
 		errorLog:  cfg.ErrorLog,
 	}
 
@@ -128,12 +139,15 @@ func NewHTTPSProxy(cfg HTTPSProxyConfig) (*HTTPSProxy, error) {
 
 	p.baseCtx, p.cancel = context.WithCancel(context.Background())
 	p.httpServer = &http.Server{
-		Handler:           p,
-		TLSConfig:         tlsConfig.Clone(),
-		Protocols:         &protos,
-		ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog:          cfg.ErrorLog,
-		BaseContext:       func(net.Listener) context.Context { return p.baseCtx },
+		Handler:             p,
+		TLSConfig:           tlsConfig.Clone(),
+		Protocols:           &protos,
+		ReadHeaderTimeout:   5 * time.Second,
+		IdleTimeout:         60 * time.Second,
+		MaxHeaderBytes:      32 << 10,
+		MaxHeaderValueCount: 128,
+		ErrorLog:            cfg.ErrorLog,
+		BaseContext:         func(net.Listener) context.Context { return p.baseCtx },
 	}
 
 	return p, nil
@@ -223,8 +237,12 @@ func (p *HTTPSProxy) maybeStartACMEHTTPServer() error {
 		return fmt.Errorf("inbound: acme http-01 listen %s: %w", httpAddr, err)
 	}
 	acmeSrv := &http.Server{
-		Handler:  p.acmeMgr.HTTPHandler(nil),
-		ErrorLog: p.errorLog,
+		Handler:             p.acmeMgr.HTTPHandler(nil),
+		ReadHeaderTimeout:   5 * time.Second,
+		IdleTimeout:         60 * time.Second,
+		MaxHeaderBytes:      32 << 10,
+		MaxHeaderValueCount: 128,
+		ErrorLog:            p.errorLog,
 	}
 	p.acmeServer = acmeSrv
 	p.mu.Unlock()
@@ -254,6 +272,22 @@ func (p *HTTPSProxy) Shutdown(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 
+	drainCtx := ctx
+	var cancelDrain context.CancelFunc
+	if drainCtx == nil || drainCtx.Done() == nil {
+		drainCtx, cancelDrain = context.WithTimeout(context.Background(), 0)
+		defer cancelDrain()
+	}
+
+	drainErrCh := make(chan error, 1)
+	if p.tunnels != nil {
+		go func() {
+			drainErrCh <- p.tunnels.Drain(drainCtx)
+		}()
+	} else {
+		drainErrCh <- nil
+	}
+
 	var firstErr error
 	if srv != nil {
 		if err := srv.Shutdown(ctx); err != nil {
@@ -264,6 +298,9 @@ func (p *HTTPSProxy) Shutdown(ctx context.Context) error {
 		for _, ln := range listeners {
 			_ = ln.Close()
 		}
+	}
+	if drainErr := <-drainErrCh; drainErr != nil && firstErr == nil {
+		firstErr = drainErr
 	}
 	if acmeSrv != nil {
 		if err := acmeSrv.Shutdown(ctx); err != nil && firstErr == nil {
@@ -336,18 +373,18 @@ func (p *HTTPSProxy) authenticateRequest(r *http.Request) (pipeline.Subject, boo
 
 	// b) Verified mTLS client certificate.
 	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 {
+		for _, chain := range r.TLS.VerifiedChains {
+			for _, c := range chain {
+				if err := validateClientCertNoExternalAIA(c); err != nil {
+					return pipeline.Subject{}, false
+				}
+			}
+		}
 		cert := r.TLS.PeerCertificates[0]
-		id := cert.Subject.CommonName
-		if id == "" && len(cert.DNSNames) > 0 {
-			id = cert.DNSNames[0]
+		if err := validateClientCertNoExternalAIA(cert); err != nil {
+			return pipeline.Subject{}, false
 		}
-		if id == "" && cert.SerialNumber != nil {
-			id = cert.SerialNumber.String()
-		}
-		return pipeline.Subject{
-			ID:         id,
-			AuthMethod: "mtls",
-		}, true
+		return subjectFromClientCert(cert), true
 	}
 
 	// c) Optional secret Transport path / headers.
@@ -455,6 +492,16 @@ func (p *HTTPSProxy) handleHTTP2Connect(w http.ResponseWriter, r *http.Request, 
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	host, _, _ := net.SplitHostPort(target)
+	unregister := p.tunnels.Register(subj.ID, host, func(string) {
+		cancel()
+		_ = targetConn.Close()
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+	})
+	defer unregister()
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = targetConn.Close()
@@ -651,9 +698,105 @@ func buildHTTPSTLSConfig(tlsSpec *TLSSpec, acmeSpec *ACMESpec) (*tls.Config, *au
 		} else if hasClientCA {
 			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 		}
+
+		// VerCellBreak mitigation: reject client certificates that embed external
+		// AIA/OCSP/CRL URLs that could trigger SSRF or side-channel fetches.
+		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			for _, chain := range verifiedChains {
+				for _, cert := range chain {
+					if err := validateClientCertNoExternalAIA(cert); err != nil {
+						return err
+					}
+				}
+			}
+			for _, raw := range rawCerts {
+				cert, err := x509.ParseCertificate(raw)
+				if err == nil {
+					if err := validateClientCertNoExternalAIA(cert); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 	}
 
 	return tlsCfg, acmeMgr, effectiveACME, nil
+}
+
+func validateClientCertNoExternalAIA(cert *x509.Certificate) error {
+	if cert == nil {
+		return nil
+	}
+	if len(cert.IssuingCertificateURL) > 0 {
+		return fmt.Errorf("inbound: client certificate contains disallowed AIA IssuingCertificateURL (%s)", cert.IssuingCertificateURL[0])
+	}
+	if len(cert.OCSPServer) > 0 {
+		return fmt.Errorf("inbound: client certificate contains disallowed OCSPServer (%s)", cert.OCSPServer[0])
+	}
+	if len(cert.CRLDistributionPoints) > 0 {
+		return fmt.Errorf("inbound: client certificate contains disallowed CRLDistributionPoints (%s)", cert.CRLDistributionPoints[0])
+	}
+	return nil
+}
+
+func subjectFromClientCert(cert *x509.Certificate) pipeline.Subject {
+	sum := sha256.Sum256(cert.Raw)
+	fp := hex.EncodeToString(sum[:])
+
+	tags := map[string]string{
+		"sha256": fp,
+	}
+	if cert.Subject.CommonName != "" {
+		tags["cn"] = cert.Subject.CommonName
+	}
+	if len(cert.DNSNames) > 0 {
+		tags["san_dns"] = strings.Join(cert.DNSNames, ",")
+		tags["san"] = cert.DNSNames[0]
+	}
+	if len(cert.EmailAddresses) > 0 {
+		tags["san_email"] = strings.Join(cert.EmailAddresses, ",")
+		if tags["san"] == "" {
+			tags["san"] = cert.EmailAddresses[0]
+		}
+	}
+	if len(cert.URIs) > 0 {
+		uris := make([]string, 0, len(cert.URIs))
+		for _, u := range cert.URIs {
+			if u != nil {
+				uris = append(uris, u.String())
+			}
+		}
+		if len(uris) > 0 {
+			tags["san_uri"] = strings.Join(uris, ",")
+			if tags["san"] == "" {
+				tags["san"] = uris[0]
+			}
+		}
+	}
+
+	id := cert.Subject.CommonName
+	if id == "" && len(cert.DNSNames) > 0 {
+		id = cert.DNSNames[0]
+	}
+	if id == "" && len(cert.EmailAddresses) > 0 {
+		id = cert.EmailAddresses[0]
+	}
+	if id == "" && tags["san_uri"] != "" {
+		id = strings.SplitN(tags["san_uri"], ",", 2)[0]
+	}
+	if id == "" && cert.SerialNumber != nil {
+		id = cert.SerialNumber.String()
+	}
+	if id == "" {
+		id = fp
+	}
+
+	return pipeline.Subject{
+		ID:         id,
+		AuthMethod: "mtls",
+		Tags:       tags,
+	}
 }
 
 func buildMasqueradeFallback(fb *FallbackSpec) (http.Handler, *http.Transport, error) {

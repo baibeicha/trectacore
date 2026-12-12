@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -85,16 +87,60 @@ func (c *PeekConn) CloseWrite() error {
 	return nil
 }
 
+// DrainBuffered writes any bytes currently buffered in the internal reader to
+// dst without reading further from the underlying connection.
+func (c *PeekConn) DrainBuffered(dst io.Writer) (int64, error) {
+	if c == nil || c.r == nil {
+		return 0, nil
+	}
+	buffered := c.r.Buffered()
+	if buffered <= 0 {
+		return 0, nil
+	}
+	b, err := c.r.Peek(buffered)
+	if len(b) == 0 {
+		return 0, err
+	}
+	var total int64
+	for len(b) > 0 {
+		nw, werr := dst.Write(b)
+		if nw > 0 {
+			_, _ = c.r.Discard(nw)
+			total += int64(nw)
+			b = b[nw:]
+		}
+		if werr != nil {
+			return total, werr
+		}
+		if nw == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+// UnwrapTCP returns the underlying *net.TCPConn when no unread bytes remain
+// buffered in the PeekConn reader.
+func (c *PeekConn) UnwrapTCP() (*net.TCPConn, bool) {
+	if c == nil || c.r == nil || c.r.Buffered() != 0 {
+		return nil, false
+	}
+	return unwrapTCPConn(c.Conn)
+}
+
 // Mixed is a one-port protocol multiplexer supporting HTTP/1.x, HTTP CONNECT,
 // unencrypted HTTP/2 (H2C), SOCKS4/4a, and SOCKS5 (TCP CONNECT & UDP ASSOCIATE).
 type Mixed struct {
-	Backend        Backend
-	H2CHandler     http.Handler
-	RequireAuth    bool
-	Auth           *Authenticator
-	TrustProxyHdrs bool
-	SOCKS5Auth     func(username, password string) bool
-	ErrorLog       *log.Logger
+	Backend              Backend
+	H2CHandler           http.Handler
+	RequireAuth          bool
+	Auth                 *Authenticator
+	TrustProxyHdrs       bool
+	AllowLegacyProtocols bool
+	TLSConfig            *tls.Config
+	Tunnels              *TunnelRegistry
+	SOCKS5Auth           func(username, password string) bool
+	ErrorLog             *log.Logger
 
 	mu         sync.Mutex
 	listeners  map[net.Listener]struct{}
@@ -108,7 +154,11 @@ type Mixed struct {
 
 // NewMixed constructs a Mixed multiplexer backed by b.
 func NewMixed(b Backend) *Mixed {
-	return &Mixed{Backend: b}
+	return &Mixed{
+		Backend:              b,
+		AllowLegacyProtocols: true,
+		Tunnels:              NewTunnelRegistry(),
+	}
 }
 
 // NewMixedFromSpec constructs a Mixed multiplexer configured from spec.
@@ -120,12 +170,44 @@ func NewMixedFromSpec(spec Spec) (*Mixed, error) {
 	if err != nil {
 		return nil, err
 	}
+	var tlsCfg *tls.Config
+	if spec.TLS != nil && spec.TLS.Enabled {
+		cfg, _, _, err := buildHTTPSTLSConfig(spec.TLS, spec.ACME)
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg = cfg
+	}
+	allowLegacy := spec.AllowLegacyProtocols
+	if auth.Required() || tlsCfg != nil {
+		allowLegacy = false
+	}
+	tunnels := spec.Tunnels
+	if tunnels == nil {
+		tunnels = NewTunnelRegistry()
+	}
 	return &Mixed{
-		Backend:        spec.Backend,
-		RequireAuth:    auth.Required(),
-		Auth:           auth,
-		TrustProxyHdrs: spec.TrustProxyHdrs,
+		Backend:              spec.Backend,
+		RequireAuth:          auth.Required(),
+		Auth:                 auth,
+		TrustProxyHdrs:       spec.TrustProxyHdrs,
+		AllowLegacyProtocols: allowLegacy,
+		TLSConfig:            tlsCfg,
+		Tunnels:              tunnels,
 	}, nil
+}
+
+func (m *Mixed) tunnelRegistry() *TunnelRegistry {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.Tunnels == nil {
+		m.Tunnels = NewTunnelRegistry()
+	}
+	reg := m.Tunnels
+	m.mu.Unlock()
+	return reg
 }
 
 // Serve accepts incoming connections on ln and dispatches each to ServeConn
@@ -139,6 +221,10 @@ func (m *Mixed) Serve(ln net.Listener) error {
 	}
 
 	baseCtx := m.ensureServer()
+
+	if m.TLSConfig != nil {
+		ln = tls.NewListener(ln, m.TLSConfig.Clone())
+	}
 
 	m.mu.Lock()
 	if m.listeners == nil {
@@ -195,16 +281,20 @@ func (m *Mixed) ensureServer() context.Context {
 func (m *Mixed) newHTTPServer(handler http.Handler) *http.Server {
 	var protos http.Protocols
 	protos.SetHTTP1(true)
-	protos.SetUnencryptedHTTP2(true)
+	protos.SetUnencryptedHTTP2(m.AllowLegacyProtocols)
 	return &http.Server{
-		Handler:   handler,
-		Protocols: &protos,
-		ErrorLog:  m.ErrorLog,
+		Handler:             handler,
+		Protocols:           &protos,
+		ReadHeaderTimeout:   5 * time.Second,
+		IdleTimeout:         60 * time.Second,
+		MaxHeaderBytes:      32 << 10,
+		MaxHeaderValueCount: 128,
+		ErrorLog:            m.ErrorLog,
 	}
 }
 
 // Shutdown gracefully shuts down the multiplexer, closing listeners and waiting
-// for active connections until ctx expires.
+// for active connections and tunnels until ctx expires.
 func (m *Mixed) Shutdown(ctx context.Context) error {
 	m.closed.Store(true)
 
@@ -215,7 +305,24 @@ func (m *Mixed) Shutdown(ctx context.Context) error {
 	srv := m.httpServer
 	chanLn := m.chanLn
 	cancel := m.cancel
+	tunnels := m.Tunnels
 	m.mu.Unlock()
+
+	drainCtx := ctx
+	var cancelDrain context.CancelFunc
+	if drainCtx == nil || drainCtx.Done() == nil {
+		drainCtx, cancelDrain = context.WithTimeout(context.Background(), 0)
+		defer cancelDrain()
+	}
+
+	drainErrCh := make(chan error, 1)
+	if tunnels != nil {
+		go func() {
+			drainErrCh <- tunnels.Drain(drainCtx)
+		}()
+	} else {
+		drainErrCh <- nil
+	}
 
 	var err error
 	if srv != nil {
@@ -223,6 +330,9 @@ func (m *Mixed) Shutdown(ctx context.Context) error {
 	}
 	if chanLn != nil {
 		_ = chanLn.Close()
+	}
+	if drainErr := <-drainErrCh; err == nil {
+		err = drainErr
 	}
 	if cancel != nil {
 		cancel()
@@ -290,6 +400,10 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 	switch first[0] {
 	case 0x04:
 		defer pc.Close()
+		if !m.AllowLegacyProtocols {
+			_ = writeSOCKS4Reply(pc, socks4RepRejected, nil)
+			return errors.New("inbound: legacy protocol SOCKS4 disabled")
+		}
 		if m.RequireAuth || (m.Auth != nil && m.Auth.Required()) {
 			_ = writeSOCKS4Reply(pc, socks4RepRejected, nil)
 			return errors.New("socks4: authentication required")
@@ -300,6 +414,10 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 		return m.serveSOCKS5(ctx, pc)
 	case 'P':
 		if isH2C, err := looksLikeH2C(pc); err == nil && isH2C {
+			if !m.AllowLegacyProtocols {
+				_ = pc.Close()
+				return errors.New("inbound: legacy protocol H2C disabled")
+			}
 			return m.serveHTTP(ctx, pc, true)
 		}
 	}
@@ -429,18 +547,11 @@ func relayConn(ctx context.Context, a, b net.Conn) error {
 
 	done := make(chan error, 1)
 	go func() {
-		bufPtrA := relayBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(b, a, *bufPtrA)
-		relayBufPool.Put(bufPtrA)
-		closeWrite(b)
+		_, err := SpliceRelayChunked(ctx, b, a, 0, nil)
 		done <- err
 	}()
 
-	bufPtrB := relayBufPool.Get().(*[]byte)
-	_, errB := io.CopyBuffer(a, b, *bufPtrB)
-	relayBufPool.Put(bufPtrB)
-	closeWrite(a)
-
+	_, errB := SpliceRelayChunked(ctx, a, b, 0, nil)
 	errA := <-done
 	_ = a.Close()
 	_ = b.Close()
@@ -452,6 +563,99 @@ func relayConn(ctx context.Context, a, b net.Conn) error {
 		return errB
 	}
 	return nil
+}
+
+const spliceChunkSize int64 = 1 << 20 // 1 MiB
+
+func unwrapTCPConn(v any) (*net.TCPConn, bool) {
+	for range 8 {
+		if v == nil {
+			return nil, false
+		}
+		switch c := v.(type) {
+		case *net.TCPConn:
+			return c, c != nil
+		case *tls.Conn:
+			return nil, false
+		case *PeekConn:
+			if c == nil || c.r == nil || c.r.Buffered() != 0 {
+				return nil, false
+			}
+			v = c.Conn
+		case interface{ Unwrap() net.Conn }:
+			v = c.Unwrap()
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func drainBufferedIfAny(dst io.Writer, src io.Reader, idleTimeout time.Duration, counter *atomic.Int64) (int64, error) {
+	drainer, ok := src.(interface {
+		DrainBuffered(io.Writer) (int64, error)
+	})
+	if !ok {
+		return 0, nil
+	}
+	if idleTimeout > 0 {
+		setWriteDeadline(dst, time.Now().Add(idleTimeout))
+	}
+	n, err := drainer.DrainBuffered(dst)
+	if n > 0 && counter != nil {
+		counter.Add(n)
+	}
+	return n, err
+}
+
+func copyChunkedBuffered(ctx context.Context, dst io.Writer, src io.Reader, idleTimeout time.Duration, counter *atomic.Int64) (int64, error) {
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+
+	var total int64
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		if idleTimeout > 0 {
+			deadline := time.Now().Add(idleTimeout)
+			setReadDeadline(src, deadline)
+			setWriteDeadline(dst, deadline)
+		}
+		lr := io.LimitedReader{R: src, N: spliceChunkSize}
+		n, err := io.CopyBuffer(dst, &lr, *bufPtr)
+		if n > 0 {
+			total += n
+			if counter != nil {
+				counter.Add(n)
+			}
+		}
+		if err != nil {
+			return total, err
+		}
+		if lr.N > 0 {
+			closeWriteAny(dst)
+			return total, nil
+		}
+	}
+}
+
+func setReadDeadline(r any, t time.Time) {
+	if d, ok := r.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = d.SetReadDeadline(t)
+	}
+}
+
+func setWriteDeadline(w any, t time.Time) {
+	if d, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = d.SetWriteDeadline(t)
+	}
+}
+
+func closeWriteAny(w any) {
+	if cw, ok := w.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
 }
 
 func closeWrite(c net.Conn) {
@@ -484,6 +688,11 @@ func (tc *trackedConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+// Unwrap returns the underlying net.Conn wrapped by trackedConn.
+func (tc *trackedConn) Unwrap() net.Conn {
+	return tc.Conn
 }
 
 type chanListener struct {

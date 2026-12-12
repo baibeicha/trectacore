@@ -345,6 +345,7 @@ type Engine struct {
 	ring            *pipeline.RingBuffer
 	captures        *captureRing
 	hub             *pipeline.EventHub
+	tunnels         *inbound.TunnelRegistry
 
 	activeConns   atomic.Int64
 	totalReqs     atomic.Int64
@@ -401,6 +402,7 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		ring:            pipeline.NewRingBuffer(cfg.RingBufferSize),
 		captures:        newCaptureRing(cfg.RingBufferSize),
 		hub:             pipeline.NewEventHub(),
+		tunnels:         inbound.NewTunnelRegistry(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -684,7 +686,23 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		cancel()
 	}
 
+	drainCtx := ctx
+	var cancelDrain context.CancelFunc
+	if drainCtx == nil || drainCtx.Done() == nil {
+		drainCtx, cancelDrain = context.WithTimeout(context.Background(), 0)
+		defer cancelDrain()
+	}
+
 	var errs []error
+	drainErrCh := make(chan error, 1)
+	if e.tunnels != nil {
+		go func() {
+			drainErrCh <- e.tunnels.Drain(drainCtx)
+		}()
+	} else {
+		drainErrCh <- nil
+	}
+
 	for _, entry := range entries {
 		if entry.managed != nil {
 			entry.managed.stopping.Store(true)
@@ -699,6 +717,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
+	}
+
+	if drainErr := <-drainErrCh; drainErr != nil {
+		errs = append(errs, drainErr)
 	}
 
 	done := make(chan struct{})
@@ -725,6 +747,22 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	e.hub.Close()
 
 	return errors.Join(errs...)
+}
+
+// TunnelRegistry returns the Engine's active tunnel registry.
+func (e *Engine) TunnelRegistry() *inbound.TunnelRegistry {
+	if e == nil {
+		return nil
+	}
+	return e.tunnels
+}
+
+// RevokeTenant immediately closes active tunnels matching tenantID and/or host.
+func (e *Engine) RevokeTenant(tenantID, host string) int {
+	if e == nil || e.tunnels == nil {
+		return 0
+	}
+	return e.tunnels.RevokeTenant(tenantID, host)
 }
 
 // Dialer returns a net.Dialer-compatible dialer enforced by the Engine's policies and routes.
@@ -1704,6 +1742,14 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		}
 		defer mitmTransport.CloseIdleConnections()
 		mitmRT := wrapRoundTripper(st, mitmTransport)
+		tunnelCtx, cancelTunnel := context.WithCancel(r.Context())
+		defer cancelTunnel()
+		unregister := e.tunnels.Register(subj.ID, host, func(string) {
+			cancelTunnel()
+			mitmTransport.CloseIdleConnections()
+		})
+		defer unregister()
+
 		e.emit(pipeline.TrafficEvent{
 			Request:    meta,
 			Outbound:   outboundName + "(mitm)",
@@ -1711,7 +1757,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 			Duration:   time.Since(start),
 			State:      pipeline.EventStateOpen,
 		})
-		st.mitm.ServeConnect(w, r, dialUpstream, mitmRT)
+		st.mitm.ServeConnect(w, r.WithContext(tunnelCtx), dialUpstream, mitmRT)
 		e.emit(pipeline.TrafficEvent{
 			Request:    meta,
 			Outbound:   outboundName + "(mitm)",
@@ -1778,12 +1824,27 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		State:      pipeline.EventStateOpen,
 	})
 
+	tunnelCtx, cancelTunnel := context.WithCancel(r.Context())
+	defer cancelTunnel()
+	unregister := e.tunnels.Register(subj.ID, host, func(string) {
+		cancelTunnel()
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	})
+	defer unregister()
+
 	var clientReader io.Reader = clientConn
+	var preBytesOut int64
 	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
-		clientReader = io.MultiReader(bufRW.Reader, clientConn)
+		n, err := io.CopyN(upstreamConn, bufRW.Reader, int64(bufRW.Reader.Buffered()))
+		preBytesOut = n
+		if err != nil {
+			clientReader = io.MultiReader(bufRW.Reader, clientConn)
+		}
 	}
 
-	bytesOut, bytesIn := copyBidirectional(clientConn, clientReader, upstreamConn)
+	bytesOut, bytesIn := copyBidirectional(tunnelCtx, clientConn, clientReader, upstreamConn, st.cfg.IdleTimeout)
+	bytesOut += preBytesOut
 
 	e.emit(pipeline.TrafficEvent{
 		Request:    meta,
@@ -1853,18 +1914,29 @@ func (e *Engine) nextID() string {
 
 // InboundSpec converts a ListenerConfig and runtime dependencies into an inbound.Spec.
 func InboundSpec(lcfg ListenerConfig, backend inbound.Backend, guard *ssrf.Guard) inbound.Spec {
+	requireAuth := len(lcfg.Users) > 0 || (lcfg.Auth != nil && lcfg.Auth.Required && !lcfg.Auth.AllowAnonymous && strings.ToLower(strings.TrimSpace(lcfg.Auth.Mode)) != "none")
+	tlsEnabled := lcfg.TLS != nil && lcfg.TLS.Enabled
+	isPublic := inbound.IsPublicListenerType(lcfg.Type) || (strings.TrimSpace(lcfg.Listen) != "" && inbound.IsPublicListenAddr(lcfg.Listen))
+
+	var tunnels *inbound.TunnelRegistry
+	if tp, ok := backend.(interface{ TunnelRegistry() *inbound.TunnelRegistry }); ok {
+		tunnels = tp.TunnelRegistry()
+	}
+
 	spec := inbound.Spec{
-		Name:           lcfg.Name,
-		Type:           lcfg.Type,
-		Listen:         lcfg.Listen,
-		Backend:        backend,
-		Users:          toInboundUsers(lcfg.Users),
-		Method:         lcfg.Method,
-		PreSharedKey:   lcfg.PreSharedKey,
-		Password:       lcfg.Password,
-		TrustProxyHdrs: lcfg.TrustProxyHdrs,
-		Guard:          guard,
-		Options:        maps.Clone(lcfg.Options),
+		Name:                 lcfg.Name,
+		Type:                 lcfg.Type,
+		Listen:               lcfg.Listen,
+		Backend:              backend,
+		Users:                toInboundUsers(lcfg.Users),
+		Method:               lcfg.Method,
+		PreSharedKey:         lcfg.PreSharedKey,
+		Password:             lcfg.Password,
+		TrustProxyHdrs:       lcfg.TrustProxyHdrs,
+		AllowLegacyProtocols: !requireAuth && !tlsEnabled && !isPublic,
+		Guard:                guard,
+		Tunnels:              tunnels,
+		Options:              maps.Clone(lcfg.Options),
 	}
 	if lcfg.Auth != nil {
 		spec.Auth = &inbound.AuthSpec{
@@ -2480,28 +2552,22 @@ var relayBufPool = sync.Pool{
 	},
 }
 
-func copyWithPool(dst io.Writer, src io.Reader) int64 {
-	bp := relayBufPool.Get().(*[]byte)
-	n, _ := io.CopyBuffer(dst, src, *bp)
-	relayBufPool.Put(bp)
-	return n
-}
-
-func copyBidirectional(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) (bytesOut, bytesIn int64) {
+func copyBidirectional(ctx context.Context, clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn, idleTimeout time.Duration) (bytesOut, bytesIn int64) {
+	var outCounter, inCounter atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 
 	go func() {
 		defer wg.Done()
-		bytesOut = copyWithPool(upstreamConn, clientReader)
+		_, _ = inbound.SpliceRelayChunked(ctx, upstreamConn, clientReader, idleTimeout, &outCounter)
 		closeWrite(upstreamConn)
 	}()
 
-	bytesIn = copyWithPool(clientConn, upstreamConn)
+	_, _ = inbound.SpliceRelayChunked(ctx, clientConn, upstreamConn, idleTimeout, &inCounter)
 	closeWrite(clientConn)
 
 	wg.Wait()
-	return bytesOut, bytesIn
+	return outCounter.Load(), inCounter.Load()
 }
 
 func closeWrite(c net.Conn) {

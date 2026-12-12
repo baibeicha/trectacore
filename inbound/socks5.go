@@ -74,7 +74,17 @@ func (m *Mixed) serveSOCKS5(ctx context.Context, pc *PeekConn) error {
 			_ = targetConn.Close()
 			return err
 		}
-		return relayConn(ctx, pc, targetConn)
+
+		tunnelCtx, cancelTunnel := context.WithCancel(ctx)
+		defer cancelTunnel()
+		unregister := m.tunnelRegistry().Register(subj.ID, host, func(string) {
+			cancelTunnel()
+			_ = pc.Close()
+			_ = targetConn.Close()
+		})
+		defer unregister()
+
+		return relayConn(tunnelCtx, pc, targetConn)
 
 	case socks5CmdUDPAssociate:
 		return m.serveSOCKS5UDP(ctx, pc, subj, ip, port)
@@ -164,6 +174,18 @@ func (m *Mixed) readSOCKS5UserPass(pc *PeekConn) (pipeline.Subject, error) {
 
 	username := string(uname)
 	password := string(passwd)
+	if m.Auth != nil && (m.Auth.hasCredentials() || m.Auth.Required() || m.RequireAuth) {
+		subj, ok := m.Auth.authenticateSOCKS5(username, password, m.RequireAuth)
+		if !ok {
+			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
+			return pipeline.Subject{}, errors.New("socks5: authentication failed")
+		}
+		if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {
+			return pipeline.Subject{}, err
+		}
+		return subj, nil
+	}
+
 	if m.SOCKS5Auth != nil {
 		if !m.SOCKS5Auth(username, password) {
 			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
@@ -175,16 +197,9 @@ func (m *Mixed) readSOCKS5UserPass(pc *PeekConn) (pipeline.Subject, error) {
 		return pipeline.ParseUsernameRouting(username), nil
 	}
 
-	if m.Auth != nil || m.RequireAuth {
-		subj, ok := m.Auth.authenticateSOCKS5(username, password, m.RequireAuth)
-		if !ok {
-			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
-			return pipeline.Subject{}, errors.New("socks5: authentication failed")
-		}
-		if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {
-			return pipeline.Subject{}, err
-		}
-		return subj, nil
+	if m.RequireAuth {
+		_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
+		return pipeline.Subject{}, errors.New("socks5: authentication failed")
 	}
 
 	if _, err := pc.Write([]byte{socks5UserPassVersion, socks5AuthSuccess}); err != nil {
@@ -299,6 +314,14 @@ func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.
 
 	udpCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	unregister := m.tunnelRegistry().Register(subj.ID, "", func(string) {
+		cancel()
+		_ = udpConn.Close()
+		_ = outPkt.Close()
+		_ = pc.Close()
+	})
+	defer unregister()
 
 	go func() {
 		<-udpCtx.Done()

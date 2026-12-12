@@ -68,7 +68,16 @@ func (m *Mixed) serveSOCKS4(ctx context.Context, pc *PeekConn) error {
 		return err
 	}
 
-	return relayConn(ctx, pc, targetConn)
+	tunnelCtx, cancelTunnel := context.WithCancel(ctx)
+	defer cancelTunnel()
+	unregister := m.tunnelRegistry().Register(subj.ID, host, func(string) {
+		cancelTunnel()
+		_ = pc.Close()
+		_ = targetConn.Close()
+	})
+	defer unregister()
+
+	return relayConn(tunnelCtx, pc, targetConn)
 }
 
 func readNullString(r io.Reader, maxLen int) (string, error) {

@@ -3,6 +3,7 @@ package trectacore_test
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -464,4 +466,165 @@ func TestHardenPublicServerConfigAndEngineSSRFBlocking(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestInboundSpecAllowLegacyProtocolsDefaults(t *testing.T) {
+	localSpec := trectacore.InboundSpec(trectacore.ListenerConfig{
+		Name:   "local-mixed",
+		Type:   "mixed",
+		Listen: "127.0.0.1:1080",
+	}, nil, nil)
+	if !localSpec.AllowLegacyProtocols {
+		t.Fatal("expected local unauthenticated mixed spec to have AllowLegacyProtocols=true")
+	}
+
+	authSpec := trectacore.InboundSpec(trectacore.ListenerConfig{
+		Name:   "auth-mixed",
+		Type:   "mixed",
+		Listen: "127.0.0.1:1080",
+		Auth:   &trectacore.ListenerAuthConfig{Required: true, Tokens: []string{"tok"}},
+	}, nil, nil)
+	if authSpec.AllowLegacyProtocols {
+		t.Fatal("expected authenticated mixed spec to have AllowLegacyProtocols=false")
+	}
+
+	tlsSpec := trectacore.InboundSpec(trectacore.ListenerConfig{
+		Name:   "tls-mixed",
+		Type:   "mixed",
+		Listen: "127.0.0.1:1080",
+		TLS:    &trectacore.ListenerTLSConfig{Enabled: true},
+	}, nil, nil)
+	if tlsSpec.AllowLegacyProtocols {
+		t.Fatal("expected TLS-enabled mixed spec to have AllowLegacyProtocols=false")
+	}
+
+	publicSpec := trectacore.InboundSpec(trectacore.ListenerConfig{
+		Name:   "public-mixed",
+		Type:   "mixed",
+		Listen: "0.0.0.0:1080",
+	}, nil, nil)
+	if publicSpec.AllowLegacyProtocols {
+		t.Fatal("expected public mixed spec to have AllowLegacyProtocols=false")
+	}
+}
+
+func TestEngineTunnelRevokeAndGracefulDrain(t *testing.T) {
+	// Start a TCP echo server that keeps connections open until client closes.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Listeners = []trectacore.ListenerConfig{
+		{
+			Name:   "auth-mixed",
+			Type:   "mixed",
+			Listen: "127.0.0.1:0",
+			Auth: &trectacore.ListenerAuthConfig{
+				Required: true,
+				Users: []trectacore.ListenerUserConfig{
+					{ID: "tenant-1", Username: "u1", Password: "p1"},
+					{ID: "tenant-2", Username: "u2", Password: "p2"},
+				},
+			},
+		},
+	}
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("trectacore.New: %v", err)
+	}
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen proxy: %v", err)
+	}
+	go func() { _ = eng.ServeListener(cfg.Listeners[0], proxyLn) }()
+
+	dialConnect := func(user, pass string) net.Conn {
+		conn, err := net.DialTimeout("tcp", proxyLn.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		req := "CONNECT " + echoLn.Addr().String() + " HTTP/1.1\r\n" +
+			"Host: " + echoLn.Addr().String() + "\r\n" +
+			"Proxy-Authorization: Basic " + auth + "\r\n\r\n"
+		if _, err := io.WriteString(conn, req); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_ = conn.Close()
+			t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		}
+		return conn
+	}
+
+	c1 := dialConnect("u1", "p1")
+	defer c1.Close()
+	c2 := dialConnect("u2", "p2")
+	defer c2.Close()
+
+	// Verify both tunnels work.
+	if _, err := io.WriteString(c1, "ping1"); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	b1 := make([]byte, 5)
+	if _, err := io.ReadFull(c1, b1); err != nil || string(b1) != "ping1" {
+		t.Fatalf("read c1 = %q, err=%v", b1, err)
+	}
+
+	// Revoke tenant-1 only; c1 should close immediately while c2 stays alive.
+	if revoked := eng.RevokeTenant("tenant-1", "127.0.0.1"); revoked != 1 {
+		t.Fatalf("RevokeTenant = %d, want 1", revoked)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	var tmp [1]byte
+	if _, err := c1.Read(tmp[:]); err == nil {
+		t.Fatalf("expected c1 to be closed after RevokeTenant")
+	}
+
+	if _, err := io.WriteString(c2, "ping2"); err != nil {
+		t.Fatalf("write c2 after tenant-1 revoke: %v", err)
+	}
+	b2 := make([]byte, 5)
+	if _, err := io.ReadFull(c2, b2); err != nil || string(b2) != "ping2" {
+		t.Fatalf("read c2 = %q, err=%v", b2, err)
+	}
+
+	// Shutdown with a short deadline should wait up to deadline and then force-close c2.
+	shutCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_ = eng.Shutdown(shutCtx)
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2.Read(tmp[:]); err == nil || !strings.Contains(err.Error(), "EOF") && !errors.Is(err, io.EOF) {
+		// On Windows/Linux, closed peer returns EOF or connection reset.
+		if err == nil {
+			t.Fatalf("expected c2 to be closed after Shutdown drain")
+		}
+	}
 }
