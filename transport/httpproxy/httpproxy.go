@@ -152,8 +152,8 @@ func NewFromSpec(spec transport.Spec) (*Dialer, error) {
 			InsecureSkipVerify: spec.InsecureSkipVerify,
 		}
 	}
-	var baseDialer transport.Dialer
-	if spec.Resolver != nil {
+	baseDialer := spec.BaseDialer
+	if baseDialer == nil && (spec.Resolver != nil || spec.Control != nil || spec.PacketControl != nil) {
 		d, err := transport.NewDirectDialer(spec)
 		if err != nil {
 			return nil, err

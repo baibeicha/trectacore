@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,11 +109,11 @@ func NewDirectDialer(spec Spec) (*DirectDialer, error) {
 		KeepAlive: 30 * time.Second,
 		LocalAddr: localAddr,
 	}
-	if spec.Control != nil {
-		d.Control = spec.Control
-	} else if spec.Guard != nil {
-		d.Control = spec.Guard.DialerControl()
+	baseControl := spec.Control
+	if baseControl == nil && spec.Guard != nil {
+		baseControl = spec.Guard.DialerControl()
 	}
+	d.Control = localBindControl(len(localIP) > 0, baseControl)
 
 	return &DirectDialer{
 		dialer:        d,
@@ -124,34 +126,68 @@ func NewDirectDialer(spec Spec) (*DirectDialer, error) {
 
 // DialPacket opens an unbound local UDP PacketConn honoring LocalAddr and PacketControl.
 func (d *DirectDialer) DialPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	if d.guard != nil && addr != "" {
-		if host, _, err := net.SplitHostPort(addr); err == nil {
-			if ip, err := net.ParseIP(strings.Trim(host, "[]")), error(nil); ip != nil && err == nil {
-				// Leave full SSRF check to Engine.DialTargetPacket or CheckAddr when netip parses.
-				_ = ip
-			}
+	if d.guard != nil && strings.TrimSpace(addr) != "" {
+		if err := d.checkPacketTarget(addr); err != nil {
+			return nil, err
 		}
 	}
 	laddr := ":0"
 	if len(d.localIP) > 0 {
 		laddr = net.JoinHostPort(d.localIP.String(), "0")
 	}
-	lc := net.ListenConfig{Control: d.packetControl}
+	lc := net.ListenConfig{
+		Control: localBindControl(len(d.localIP) > 0, d.packetControl),
+	}
 	return lc.ListenPacket(ctx, "udp", laddr)
+}
+
+func (d *DirectDialer) checkPacketTarget(addr string) error {
+	trimmed := strings.TrimSpace(addr)
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil {
+		return d.guard.CheckAddrPort(ap)
+	}
+	if host, portStr, err := net.SplitHostPort(trimmed); err == nil {
+		if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+			if port, err := strconv.ParseUint(portStr, 10, 16); err == nil {
+				return d.guard.CheckAddrPort(netip.AddrPortFrom(ip, uint16(port)))
+			}
+			return d.guard.CheckAddr(ip)
+		}
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(trimmed, "[]")); err == nil {
+		return d.guard.CheckAddr(ip)
+	}
+	return nil
+}
+
+func (d *DirectDialer) dialerForNetwork(network string) net.Dialer {
+	dialer := d.dialer
+	if len(d.localIP) > 0 {
+		switch strings.ToLower(strings.TrimSpace(network)) {
+		case "udp", "udp4", "udp6":
+			dialer.LocalAddr = &net.UDPAddr{IP: d.localIP}
+		case "tcp", "tcp4", "tcp6":
+			dialer.LocalAddr = &net.TCPAddr{IP: d.localIP}
+		default:
+			dialer.LocalAddr = nil
+		}
+	}
+	return dialer
 }
 
 // DialContext opens a direct socket connection after enforcing SSRF controls.
 func (d *DirectDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := d.dialerForNetwork(network)
 	if d.resolver == nil {
-		return d.dialer.DialContext(ctx, network, addr)
+		return dialer.DialContext(ctx, network, addr)
 	}
 
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return d.dialer.DialContext(ctx, network, addr)
+		return dialer.DialContext(ctx, network, addr)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return d.dialer.DialContext(ctx, network, addr)
+		return dialer.DialContext(ctx, network, addr)
 	}
 
 	ipNet := "ip"
@@ -170,7 +206,7 @@ func (d *DirectDialer) DialContext(ctx context.Context, network, addr string) (n
 	var firstErr error
 	for _, ip := range addrs {
 		target := net.JoinHostPort(ip.String(), port)
-		conn, dialErr := d.dialer.DialContext(ctx, network, target)
+		conn, dialErr := dialer.DialContext(ctx, network, target)
 		if dialErr == nil {
 			return conn, nil
 		}

@@ -14,7 +14,13 @@ import (
 type HardeningOptions struct {
 	ControlAPIAddr string
 	ProtectedPorts []uint16
+	AllowSMTP      bool
 }
+
+var (
+	hardenedSMTPPorts      = []uint16{25, 465, 587}
+	hardenedAmplifierPorts = []uint16{19, 11211}
+)
 
 var hardenedDenyCIDRs = []string{
 	// Loopback
@@ -28,6 +34,7 @@ var hardenedDenyCIDRs = []string{
 	"169.254.169.254/32",
 	"169.254.0.0/16",
 	"fd00:ec2::254/128",
+	"fd20:ce::254/128",
 	// IPv6 link-local
 	"fe80::/10",
 	// CGNAT
@@ -136,6 +143,14 @@ func HardenSSRFPolicy(p ssrf.Policy, opts HardeningOptions) ssrf.Policy {
 		addPort(apiPort)
 	}
 	for _, port := range opts.ProtectedPorts {
+		addPort(port)
+	}
+	if !opts.AllowSMTP {
+		for _, port := range hardenedSMTPPorts {
+			addPort(port)
+		}
+	}
+	for _, port := range hardenedAmplifierPorts {
 		addPort(port)
 	}
 

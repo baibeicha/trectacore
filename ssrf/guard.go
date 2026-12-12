@@ -16,7 +16,7 @@ var ErrBlocked = errors.New("ssrf: target address blocked by policy")
 var (
 	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
 	reservedV4     = netip.MustParsePrefix("240.0.0.0/4")
-	v6UniqueLocal  = netip.MustParsePrefix("fc00::/7")
+	v6UniqueLocal  = netip.MustParsePrefix("fc00::/7") // Includes cloud IPv6 metadata (fd00:ec2::254, fd20:ce::254)
 	v4ThisNetwork  = netip.MustParsePrefix("0.0.0.0/8")
 )
 
@@ -121,6 +121,21 @@ func (g *Guard) DialerControl() func(network, address string, c syscall.RawConn)
 		ap, err := netip.ParseAddrPort(address)
 		if err != nil {
 			return fmt.Errorf("%w: cannot parse socket address %q: %v", ErrBlocked, address, err)
+		}
+		return g.CheckAddrPort(ap)
+	}
+}
+
+// PacketControl returns a socket Control hook that validates UDP socket addresses
+// against the SSRF policy via CheckAddrPort.
+func (g *Guard) PacketControl() func(network, address string, c syscall.RawConn) error {
+	if g == nil {
+		return nil
+	}
+	return func(_ string, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: cannot parse packet socket address %q: %v", ErrBlocked, address, err)
 		}
 		return g.CheckAddrPort(ap)
 	}

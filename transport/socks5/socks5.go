@@ -131,8 +131,8 @@ func New(cfg Config) (*Dialer, error) {
 
 // NewFromSpec constructs a SOCKS5 Dialer from a transport.Spec.
 func NewFromSpec(spec transport.Spec) (*Dialer, error) {
-	var baseDialer transport.Dialer
-	if spec.Resolver != nil {
+	baseDialer := spec.BaseDialer
+	if baseDialer == nil && (spec.Resolver != nil || spec.Control != nil || spec.PacketControl != nil) {
 		d, err := transport.NewDirectDialer(spec)
 		if err != nil {
 			return nil, err

@@ -564,3 +564,40 @@ func TestHardenSSRFPolicyAndGuardCheckAddrPort(t *testing.T) {
 		}
 	}
 }
+
+func TestHardenSSRFPolicySMTPAndAmplifiersAndIMDSv6(t *testing.T) {
+	defaultHardened := HardenSSRFPolicy(ssrf.Policy{}, HardeningOptions{})
+	guard, err := ssrf.NewGuard(defaultHardened)
+	if err != nil {
+		t.Fatalf("ssrf.NewGuard: %v", err)
+	}
+
+	for _, port := range []uint16{25, 465, 587, 19, 11211} {
+		if !guard.HasDeniedPort(port) {
+			t.Errorf("expected port %d to be denied by default", port)
+		}
+	}
+
+	for _, imds := range []string{"169.254.169.254:80", "[fd00:ec2::254]:80", "[fd20:ce::254]:80"} {
+		ap := netip.MustParseAddrPort(imds)
+		if err := guard.CheckAddrPort(ap); !errors.Is(err, ssrf.ErrBlocked) {
+			t.Errorf("CheckAddrPort(%s) = %v, want ssrf.ErrBlocked", imds, err)
+		}
+	}
+
+	smtpAllowed := HardenSSRFPolicy(ssrf.Policy{}, HardeningOptions{AllowSMTP: true})
+	smtpGuard, err := ssrf.NewGuard(smtpAllowed)
+	if err != nil {
+		t.Fatalf("ssrf.NewGuard(AllowSMTP): %v", err)
+	}
+	for _, port := range []uint16{25, 465, 587} {
+		if smtpGuard.HasDeniedPort(port) {
+			t.Errorf("expected port %d to be allowed when AllowSMTP=true", port)
+		}
+	}
+	for _, port := range []uint16{19, 11211} {
+		if !smtpGuard.HasDeniedPort(port) {
+			t.Errorf("expected amplifier port %d to remain denied when AllowSMTP=true", port)
+		}
+	}
+}
