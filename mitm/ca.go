@@ -26,10 +26,12 @@ import (
 )
 
 const (
-	defaultCAValidFor   = 365 * 24 * time.Hour
-	defaultLeafValidFor = 24 * time.Hour
-	defaultCacheMaxSize = 1024
-	defaultCacheTTL     = 12 * time.Hour
+	defaultCAValidFor       = 365 * 24 * time.Hour
+	defaultTenantCAValidFor = 7 * 24 * time.Hour
+	defaultLeafValidFor     = 24 * time.Hour
+	defaultCacheMaxSize     = 1024
+	defaultTenantCAMaxSize  = 256
+	defaultCacheTTL         = 12 * time.Hour
 )
 
 // CA manages a Root Certificate Authority and mints/caches leaf TLS certificates
@@ -46,7 +48,27 @@ type CA struct {
 	maxCache int
 	cacheTTL time.Duration
 
+	tenantMu    sync.Mutex
+	tenantCache map[string]*list.Element
+	tenantLRU   *list.List
+	maxTenantCA int
+	tenantSFMu  sync.Mutex
+	tenantSF    map[string]*tenantFlightCall
+
 	sf singleflightGroup
+}
+
+type tenantCAEntry struct {
+	tenantID  string
+	cert      *x509.Certificate
+	key       crypto.Signer
+	expiresAt time.Time
+}
+
+type tenantFlightCall struct {
+	wg  sync.WaitGroup
+	val *tenantCAEntry
+	err error
 }
 
 type certCacheEntry struct {
@@ -122,8 +144,7 @@ func GenerateCA(commonName string, validFor time.Duration) (*CA, error) {
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		MaxPathLen:            0,
-		MaxPathLenZero:        true,
+		MaxPathLen:            1,
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -181,14 +202,18 @@ func LoadCA(certPath, keyPath string) (*CA, error) {
 
 func newCA(cert *x509.Certificate, key crypto.Signer, certPEM, keyPEM []byte) *CA {
 	return &CA{
-		cert:     cert,
-		key:      key,
-		certPEM:  bytes.Clone(certPEM),
-		keyPEM:   bytes.Clone(keyPEM),
-		cache:    make(map[string]*list.Element),
-		lru:      list.New(),
-		maxCache: defaultCacheMaxSize,
-		cacheTTL: defaultCacheTTL,
+		cert:        cert,
+		key:         key,
+		certPEM:     bytes.Clone(certPEM),
+		keyPEM:      bytes.Clone(keyPEM),
+		cache:       make(map[string]*list.Element),
+		lru:         list.New(),
+		maxCache:    defaultCacheMaxSize,
+		cacheTTL:    defaultCacheTTL,
+		tenantCache: make(map[string]*list.Element),
+		tenantLRU:   list.New(),
+		maxTenantCA: defaultTenantCAMaxSize,
+		tenantSF:    make(map[string]*tenantFlightCall),
 	}
 }
 
@@ -248,6 +273,171 @@ func (ca *CA) CertForHost(host string) (*tls.Certificate, error) {
 	})
 }
 
+// CertForTenantHost returns a cached or newly minted leaf TLS certificate for
+// (tenantID, host), signed by a per-tenant intermediate CA under this Root CA.
+// When tenantID is empty, it falls back to CertForHost.
+func (ca *CA) CertForTenantHost(tenantID, host string) (*tls.Certificate, error) {
+	if ca == nil {
+		return nil, errors.New("mitm: nil CA")
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return ca.CertForHost(host)
+	}
+	norm := normalizeMITMHost(host)
+	if norm == "" {
+		return nil, errors.New("mitm: empty host")
+	}
+
+	cacheKey := tenantID + "\x00" + norm
+	if cert := ca.getCached(cacheKey); cert != nil {
+		return cert, nil
+	}
+
+	return ca.sf.do(cacheKey, func() (*tls.Certificate, error) {
+		if cert := ca.getCached(cacheKey); cert != nil {
+			return cert, nil
+		}
+		tca, err := ca.getOrMintTenantCA(tenantID)
+		if err != nil {
+			return nil, err
+		}
+		cert, expiresAt, err := mintLeafWithSigner(norm, tca.cert, tca.key, tca.cert.Raw)
+		if err != nil {
+			return nil, err
+		}
+		ca.putCached(cacheKey, cert, expiresAt)
+		return cert, nil
+	})
+}
+
+func (ca *CA) getOrMintTenantCA(tenantID string) (*tenantCAEntry, error) {
+	if entry := ca.getCachedTenantCA(tenantID); entry != nil {
+		return entry, nil
+	}
+
+	ca.tenantSFMu.Lock()
+	if c, ok := ca.tenantSF[tenantID]; ok {
+		ca.tenantSFMu.Unlock()
+		c.wg.Wait()
+		return c.val, c.err
+	}
+	c := &tenantFlightCall{}
+	c.wg.Add(1)
+	ca.tenantSF[tenantID] = c
+	ca.tenantSFMu.Unlock()
+
+	func() {
+		defer c.wg.Done()
+		if entry := ca.getCachedTenantCA(tenantID); entry != nil {
+			c.val = entry
+			return
+		}
+		entry, err := ca.mintTenantCA(tenantID)
+		if err != nil {
+			c.err = err
+			return
+		}
+		ca.putCachedTenantCA(tenantID, entry)
+		c.val = entry
+	}()
+
+	ca.tenantSFMu.Lock()
+	delete(ca.tenantSF, tenantID)
+	ca.tenantSFMu.Unlock()
+
+	return c.val, c.err
+}
+
+func (ca *CA) getCachedTenantCA(tenantID string) *tenantCAEntry {
+	now := time.Now()
+	ca.tenantMu.Lock()
+	defer ca.tenantMu.Unlock()
+
+	elem, ok := ca.tenantCache[tenantID]
+	if !ok {
+		return nil
+	}
+	entry := elem.Value.(*tenantCAEntry)
+	if !now.Before(entry.expiresAt) {
+		ca.tenantLRU.Remove(elem)
+		delete(ca.tenantCache, tenantID)
+		return nil
+	}
+	ca.tenantLRU.MoveToFront(elem)
+	return entry
+}
+
+func (ca *CA) putCachedTenantCA(tenantID string, entry *tenantCAEntry) {
+	ca.tenantMu.Lock()
+	defer ca.tenantMu.Unlock()
+
+	if elem, ok := ca.tenantCache[tenantID]; ok {
+		elem.Value = entry
+		ca.tenantLRU.MoveToFront(elem)
+		return
+	}
+	elem := ca.tenantLRU.PushFront(entry)
+	ca.tenantCache[tenantID] = elem
+
+	for ca.tenantLRU.Len() > ca.maxTenantCA {
+		back := ca.tenantLRU.Back()
+		if back == nil {
+			break
+		}
+		evicted := ca.tenantLRU.Remove(back).(*tenantCAEntry)
+		delete(ca.tenantCache, evicted.tenantID)
+	}
+}
+
+func (ca *CA) mintTenantCA(tenantID string) (*tenantCAEntry, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("mitm: generate tenant ca key: %w", err)
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	notAfter := now.Add(defaultTenantCAValidFor)
+	if ca.cert.NotAfter.Before(notAfter) {
+		notAfter = ca.cert.NotAfter
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:         "Trecta Tenant CA (" + tenantID + ")",
+			Organization:       []string{"Trecta MITM CA"},
+			OrganizationalUnit: []string{tenantID},
+		},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		return nil, fmt.Errorf("mitm: sign tenant ca cert: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("mitm: parse tenant ca cert: %w", err)
+	}
+
+	return &tenantCAEntry{
+		tenantID:  tenantID,
+		cert:      cert,
+		key:       key,
+		expiresAt: notAfter,
+	}, nil
+}
+
 func (ca *CA) getCached(host string) *tls.Certificate {
 	now := time.Now()
 	ca.mu.Lock()
@@ -303,6 +493,10 @@ func (ca *CA) putCached(host string, cert *tls.Certificate, certExpiry time.Time
 }
 
 func (ca *CA) mintLeaf(host string) (*tls.Certificate, time.Time, error) {
+	return mintLeafWithSigner(host, ca.cert, ca.key)
+}
+
+func mintLeafWithSigner(host string, issuerCert *x509.Certificate, issuerKey crypto.Signer, extraChain ...[]byte) (*tls.Certificate, time.Time, error) {
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("mitm: generate leaf key: %w", err)
@@ -315,8 +509,8 @@ func (ca *CA) mintLeaf(host string) (*tls.Certificate, time.Time, error) {
 
 	now := time.Now()
 	notAfter := now.Add(defaultLeafValidFor)
-	if ca.cert.NotAfter.Before(notAfter) {
-		notAfter = ca.cert.NotAfter
+	if issuerCert.NotAfter.Before(notAfter) {
+		notAfter = issuerCert.NotAfter
 	}
 
 	tmpl := &x509.Certificate{
@@ -336,7 +530,7 @@ func (ca *CA) mintLeaf(host string) (*tls.Certificate, time.Time, error) {
 		tmpl.DNSNames = []string{host}
 	}
 
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &leafKey.PublicKey, ca.key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuerCert, &leafKey.PublicKey, issuerKey)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("mitm: sign leaf cert: %w", err)
 	}
@@ -346,8 +540,15 @@ func (ca *CA) mintLeaf(host string) (*tls.Certificate, time.Time, error) {
 		return nil, time.Time{}, fmt.Errorf("mitm: parse leaf cert: %w", err)
 	}
 
+	chain := make([][]byte, 0, 1+len(extraChain))
+	chain = append(chain, der)
+	chain = append(chain, extraChain...)
+	if len(extraChain) == 0 {
+		chain = append(chain, issuerCert.Raw)
+	}
+
 	tlsCert := &tls.Certificate{
-		Certificate: [][]byte{der, ca.cert.Raw},
+		Certificate: chain,
 		PrivateKey:  leafKey,
 		Leaf:        leafCert,
 	}

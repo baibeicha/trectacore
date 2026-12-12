@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -97,4 +98,56 @@ func TestEventHubSubscribeAndCancel(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for subscriber close")
 	}
+}
+
+func TestEventHubDroppedAndConcurrentTagSafety(t *testing.T) {
+	hub := NewEventHub()
+	defer hub.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Slow subscriber with buffer size 1.
+	chSlow := hub.Subscribe(ctx, 1)
+	// Fast subscriber with larger buffer.
+	chFast := hub.Subscribe(ctx, 16)
+
+	tags := map[string]string{"env": "prod"}
+	ev := TrafficEvent{
+		Request: RequestMeta{
+			ID:   "req-drop",
+			Host: "example.com",
+			Subject: Subject{
+				ID:   "sub-1",
+				Tags: tags,
+			},
+		},
+	}
+
+	// Publish 3 events without draining chSlow: 1 fits, 2 drop.
+	hub.Publish(ev)
+	hub.Publish(ev)
+	hub.Publish(ev)
+
+	if got := hub.Dropped(); got != 2 {
+		t.Fatalf("expected Dropped() == 2, got %d", got)
+	}
+
+	// Mutate original tags map and concurrent subscriber copies under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 3; i++ {
+			gotEv := <-chFast
+			gotEv.Request.Subject.Tags["reader"] = "fast"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		gotEv := <-chSlow
+		gotEv.Request.Subject.Tags["reader"] = "slow"
+	}()
+	tags["publisher"] = "mutated"
+	wg.Wait()
 }

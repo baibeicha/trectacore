@@ -534,3 +534,252 @@ func TestSplitResolverBoundedCache(t *testing.T) {
 		t.Fatalf("cache grew beyond limit: len=%d max=%d", gotLen, maxDNSCacheEntries)
 	}
 }
+
+func TestSplitResolverLRUEviction(t *testing.T) {
+	var hits atomic.Int32
+	up := startMockUDPDNS(t, func(q []byte) []byte {
+		hits.Add(1)
+		return buildTestDNSResponse(q, []netip.Addr{netip.MustParseAddr("192.0.2.50")}, 60, 0, true)
+	})
+
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams: []string{up},
+		MaxCacheEntries:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert a.example, then b.example.
+	if _, err := r.LookupIP(context.Background(), "ip4", "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.LookupIP(context.Background(), "ip4", "b.example"); err != nil {
+		t.Fatal(err)
+	}
+	// Access a.example so b.example becomes LRU.
+	if _, err := r.LookupIP(context.Background(), "ip4", "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 upstream hits, got %d", hits.Load())
+	}
+
+	// Insert c.example -> evicts b.example.
+	if _, err := r.LookupIP(context.Background(), "ip4", "c.example"); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3 upstream hits, got %d", hits.Load())
+	}
+
+	// a.example should still be cached (hits remains 3).
+	if _, err := r.LookupIP(context.Background(), "ip4", "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected a.example to remain cached, hits=%d", hits.Load())
+	}
+
+	// b.example should have been evicted (hits becomes 4).
+	if _, err := r.LookupIP(context.Background(), "ip4", "b.example"); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 4 {
+		t.Fatalf("expected b.example to be evicted, hits=%d", hits.Load())
+	}
+}
+
+func TestSplitResolverNegativeCache(t *testing.T) {
+	var hits atomic.Int32
+	up := startMockUDPDNS(t, func(q []byte) []byte {
+		if hits.Add(1) == 1 {
+			return buildTestDNSResponse(q, nil, 0, 3, true) // NXDOMAIN
+		}
+		return buildTestDNSResponse(q, []netip.Addr{netip.MustParseAddr("198.51.100.9")}, 60, 0, true)
+	})
+
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams: []string{up},
+		NegativeTTL:      10 * time.Second,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.LookupIP(context.Background(), "ip4", "neg.example.com"); !errors.Is(err, ErrNameNotFound) {
+		t.Fatalf("expected ErrNameNotFound, got %v", err)
+	}
+	// Second lookup within NegativeTTL should hit negative cache.
+	if _, err := r.LookupIP(context.Background(), "ip4", "neg.example.com"); !errors.Is(err, ErrNameNotFound) {
+		t.Fatalf("expected cached ErrNameNotFound, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit due to negative cache, got %d", hits.Load())
+	}
+
+	// Advance past NegativeTTL -> should query upstream again and succeed.
+	advance(11 * time.Second)
+	got, err := r.LookupIP(context.Background(), "ip4", "neg.example.com")
+	if err != nil {
+		t.Fatalf("expected resolution after negative TTL expiry, got %v", err)
+	}
+	if len(got) != 1 || got[0] != netip.MustParseAddr("198.51.100.9") || hits.Load() != 2 {
+		t.Fatalf("unexpected result after negative cache expiry: %v hits=%d", got, hits.Load())
+	}
+}
+
+func TestSplitResolverPerDomainBudget(t *testing.T) {
+	up := startMockUDPDNS(t, func(q []byte) []byte {
+		// Return SERVFAIL (rcode 2) so results are not cached and hit budget.
+		return buildTestDNSResponse(q, nil, 0, 2, true)
+	})
+
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams:    []string{up},
+		PerDomainMaxQueries: 2,
+		PerDomainWindow:     30 * time.Second,
+		Now:                 nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		_, err := r.LookupIP(context.Background(), "ip4", "flood.example.com")
+		if err == nil || errors.Is(err, ErrRateLimited) {
+			t.Fatalf("call %d should reach upstream, got %v", i+1, err)
+		}
+	}
+
+	_, err = r.LookupIP(context.Background(), "ip4", "flood.example.com")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on 3rd query, got %v", err)
+	}
+
+	// Advance past window -> budget resets.
+	advance(31 * time.Second)
+	_, err = r.LookupIP(context.Background(), "ip4", "flood.example.com")
+	if errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected budget reset after window, got %v", err)
+	}
+}
+
+func TestSplitResolverSingleflightContextIsolation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	up := startMockUDPDNS(t, func(q []byte) []byte {
+		close(started)
+		<-release
+		return buildTestDNSResponse(q, []netip.Addr{netip.MustParseAddr("203.0.113.5")}, 60, 0, true)
+	})
+
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams: []string{up},
+		QueryTimeout:     500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Leader cancels its own context, but waiter2 must still succeed.
+	leaderCtx, leaderCancel := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.LookupIP(leaderCtx, "ip4", "slow.example.com")
+		leaderErrCh <- err
+	}()
+
+	<-started
+
+	// Waiter 1 has a short timeout and must return context.DeadlineExceeded without waiting for release.
+	waiter1Ctx, waiter1Cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer waiter1Cancel()
+	if _, err := r.LookupIP(waiter1Ctx, "ip4", "slow.example.com"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected waiter1 DeadlineExceeded, got %v", err)
+	}
+
+	// Waiter 2 waits with background context while leader cancels.
+	waiter2Ch := make(chan []netip.Addr, 1)
+	waiter2ErrCh := make(chan error, 1)
+	go func() {
+		addrs, err := r.LookupIP(context.Background(), "ip4", "slow.example.com")
+		waiter2Ch <- addrs
+		waiter2ErrCh <- err
+	}()
+
+	leaderCancel()
+	if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+
+	close(release)
+	if err := <-waiter2ErrCh; err != nil {
+		t.Fatalf("expected waiter2 to succeed despite leader cancel, got %v", err)
+	}
+	addrs := <-waiter2Ch
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddr("203.0.113.5") {
+		t.Fatalf("unexpected waiter2 addrs: %v", addrs)
+	}
+}
+
+func TestSplitResolverOnResolvedIPHook(t *testing.T) {
+	var hits atomic.Int32
+	up := startMockUDPDNS(t, func(q []byte) []byte {
+		hits.Add(1)
+		return buildTestDNSResponse(q, []netip.Addr{netip.MustParseAddr("10.0.0.5")}, 60, 0, true)
+	})
+
+	errBlocked := errors.New("ssrf: private IP blocked")
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams: []string{up},
+		OnResolvedIP: func(domain string, ip netip.Addr) error {
+			if ip.IsPrivate() {
+				return errBlocked
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.LookupIP(context.Background(), "ip4", "internal.example.com"); !errors.Is(err, errBlocked) {
+		t.Fatalf("expected errBlocked, got %v", err)
+	}
+	// Blocked IP must not be cached, so a second lookup still queries upstream and fails.
+	if _, err := r.LookupIP(context.Background(), "ip4", "internal.example.com"); !errors.Is(err, errBlocked) {
+		t.Fatalf("expected errBlocked on second call, got %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 upstream hits (blocked IP not cached), got %d", hits.Load())
+	}
+}

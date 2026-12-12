@@ -5,6 +5,7 @@ package dns
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -27,12 +28,14 @@ const (
 	qtypeAAAA uint16 = 28
 	qclassIN  uint16 = 1
 
-	defaultQueryTimeout = 5 * time.Second
-	defaultMinTTL       = 1 * time.Second
-	defaultMaxTTL       = 1 * time.Hour
-	maxUDPMessageSize   = 4096
-	maxDNSNameJumps     = 64
-	maxDNSCacheEntries  = 8192
+	defaultQueryTimeout    = 5 * time.Second
+	defaultMinTTL          = 1 * time.Second
+	defaultMaxTTL          = 1 * time.Hour
+	defaultNegativeTTL     = 10 * time.Second
+	defaultPerDomainWindow = 1 * time.Minute
+	maxUDPMessageSize      = 4096
+	maxDNSNameJumps        = 64
+	maxDNSCacheEntries     = 8192
 )
 
 var dnsUDPBufPool = sync.Pool{
@@ -51,6 +54,8 @@ var (
 	ErrNoUpstreams = errors.New("dns: no upstreams configured")
 	// ErrNameNotFound is returned when DNS responds with NXDOMAIN or no records.
 	ErrNameNotFound = errors.New("dns: name not found")
+	// ErrRateLimited is returned when a domain exceeds its per-window query budget.
+	ErrRateLimited = errors.New("dns: per-domain query budget exceeded")
 )
 
 // Resolver resolves hostnames to IP addresses.
@@ -66,16 +71,21 @@ type Rule struct {
 
 // Config configures a SplitResolver.
 type Config struct {
-	DefaultUpstreams []string
-	Rules            []Rule
-	MinTTL           time.Duration
-	MaxTTL           time.Duration
-	QueryTimeout     time.Duration
-	DoHUseGET        bool
-	Dialer           func(ctx context.Context, network, addr string) (net.Conn, error)
-	TLSConfig        *tls.Config
-	HTTPClient       *http.Client
-	Now              func() time.Time
+	DefaultUpstreams    []string
+	Rules               []Rule
+	MinTTL              time.Duration
+	MaxTTL              time.Duration
+	NegativeTTL         time.Duration
+	MaxCacheEntries     int
+	PerDomainMaxQueries int
+	PerDomainWindow     time.Duration
+	QueryTimeout        time.Duration
+	DoHUseGET           bool
+	Dialer              func(ctx context.Context, network, addr string) (net.Conn, error)
+	TLSConfig           *tls.Config
+	HTTPClient          *http.Client
+	Now                 func() time.Time
+	OnResolvedIP        func(domain string, ip netip.Addr) error
 }
 
 type normalizedRule struct {
@@ -84,14 +94,22 @@ type normalizedRule struct {
 }
 
 type cacheEntry struct {
+	key       string
 	addrs     []netip.Addr
 	expiresAt time.Time
+	negative  bool
+	negErr    error
+}
+
+type domainBudget struct {
+	windowStart time.Time
+	count       int
 }
 
 type flightCall struct {
-	wg  sync.WaitGroup
-	val lookupResult
-	err error
+	done chan struct{}
+	val  lookupResult
+	err  error
 }
 
 type lookupResult struct {
@@ -102,19 +120,28 @@ type lookupResult struct {
 // SplitResolver routes DNS lookups by domain suffix to configured upstreams,
 // caches responses by TTL, and deduplicates concurrent identical queries.
 type SplitResolver struct {
-	defaultUpstreams []string
-	rules            []normalizedRule
-	minTTL           time.Duration
-	maxTTL           time.Duration
-	queryTimeout     time.Duration
-	dohUseGET        bool
-	dialer           func(ctx context.Context, network, addr string) (net.Conn, error)
-	tlsConfig        *tls.Config
-	httpClient       *http.Client
-	now              func() time.Time
+	defaultUpstreams    []string
+	rules               []normalizedRule
+	minTTL              time.Duration
+	maxTTL              time.Duration
+	negativeTTL         time.Duration
+	maxCacheEntries     int
+	perDomainMaxQueries int
+	perDomainWindow     time.Duration
+	queryTimeout        time.Duration
+	dohUseGET           bool
+	dialer              func(ctx context.Context, network, addr string) (net.Conn, error)
+	tlsConfig           *tls.Config
+	httpClient          *http.Client
+	now                 func() time.Time
+	onResolvedIP        func(domain string, ip netip.Addr) error
 
 	cacheMu sync.RWMutex
-	cache   map[string]cacheEntry
+	cache   map[string]*list.Element
+	lru     *list.List
+
+	budgetMu sync.Mutex
+	budgets  map[string]domainBudget
 
 	flightMu sync.Mutex
 	flights  map[string]*flightCall
@@ -183,19 +210,39 @@ func NewSplitResolver(cfg Config) (*SplitResolver, error) {
 		nowFn = time.Now
 	}
 
+	negativeTTL := cfg.NegativeTTL
+	if negativeTTL <= 0 {
+		negativeTTL = defaultNegativeTTL
+	}
+	maxCacheEntries := cfg.MaxCacheEntries
+	if maxCacheEntries <= 0 {
+		maxCacheEntries = maxDNSCacheEntries
+	}
+	perDomainWindow := cfg.PerDomainWindow
+	if cfg.PerDomainMaxQueries > 0 && perDomainWindow <= 0 {
+		perDomainWindow = defaultPerDomainWindow
+	}
+
 	return &SplitResolver{
-		defaultUpstreams: defaults,
-		rules:            rules,
-		minTTL:           minTTL,
-		maxTTL:           maxTTL,
-		queryTimeout:     queryTimeout,
-		dohUseGET:        cfg.DoHUseGET,
-		dialer:           dialer,
-		tlsConfig:        cfg.TLSConfig,
-		httpClient:       httpClient,
-		now:              nowFn,
-		cache:            make(map[string]cacheEntry),
-		flights:          make(map[string]*flightCall),
+		defaultUpstreams:    defaults,
+		rules:               rules,
+		minTTL:              minTTL,
+		maxTTL:              maxTTL,
+		negativeTTL:         negativeTTL,
+		maxCacheEntries:     maxCacheEntries,
+		perDomainMaxQueries: cfg.PerDomainMaxQueries,
+		perDomainWindow:     perDomainWindow,
+		queryTimeout:        queryTimeout,
+		dohUseGET:           cfg.DoHUseGET,
+		dialer:              dialer,
+		tlsConfig:           cfg.TLSConfig,
+		httpClient:          httpClient,
+		now:                 nowFn,
+		onResolvedIP:        cfg.OnResolvedIP,
+		cache:               make(map[string]*list.Element),
+		lru:                 list.New(),
+		budgets:             make(map[string]domainBudget),
+		flights:             make(map[string]*flightCall),
 	}, nil
 }
 
@@ -219,28 +266,57 @@ func (r *SplitResolver) LookupIP(ctx context.Context, network, host string) ([]n
 	if ip, err := netip.ParseAddr(cleanHost); err == nil {
 		ip = ip.Unmap()
 		if matchesNetwork(ip, network) {
+			if r.onResolvedIP != nil {
+				if err := r.onResolvedIP(cleanHost, ip); err != nil {
+					return nil, err
+				}
+			}
 			return []netip.Addr{ip}, nil
 		}
 		return nil, fmt.Errorf("%w: %s for %s", ErrNameNotFound, cleanHost, network)
 	}
 
 	cacheKey := network + "\x00" + cleanHost
-	if addrs, ok := r.getCached(cacheKey); ok {
+	if addrs, negErr, ok := r.getCached(cacheKey); ok {
+		if negErr != nil {
+			return nil, negErr
+		}
 		return addrs, nil
 	}
 
-	res, err := r.doSingleflight(cacheKey, func() (lookupResult, error) {
-		if addrs, ok := r.getCached(cacheKey); ok {
+	res, err := r.doSingleflight(ctx, cacheKey, func(flightCtx context.Context) (lookupResult, error) {
+		if addrs, negErr, ok := r.getCached(cacheKey); ok {
+			if negErr != nil {
+				return lookupResult{}, negErr
+			}
 			return lookupResult{addrs: addrs}, nil
 		}
+		if !r.allowDomainQuery(cleanHost) {
+			return lookupResult{}, fmt.Errorf("%w: %s", ErrRateLimited, cleanHost)
+		}
 		upstreams := r.selectUpstreams(cleanHost)
-		lr, err := r.resolveWithUpstreams(ctx, network, cleanHost, upstreams)
+		lr, err := r.resolveWithUpstreams(flightCtx, network, cleanHost, upstreams)
 		if err != nil {
+			if errors.Is(err, ErrNameNotFound) && r.negativeTTL > 0 {
+				r.putNegativeCached(cacheKey, err, r.negativeTTL)
+			}
 			return lookupResult{}, err
 		}
-		if len(lr.addrs) > 0 {
-			r.putCached(cacheKey, lr.addrs, lr.ttl)
+		if len(lr.addrs) == 0 {
+			nfErr := fmt.Errorf("%w: %s", ErrNameNotFound, cleanHost)
+			if r.negativeTTL > 0 {
+				r.putNegativeCached(cacheKey, nfErr, r.negativeTTL)
+			}
+			return lookupResult{}, nfErr
 		}
+		if r.onResolvedIP != nil {
+			for _, ip := range lr.addrs {
+				if err := r.onResolvedIP(cleanHost, ip); err != nil {
+					return lookupResult{}, err
+				}
+			}
+		}
+		r.putCached(cacheKey, lr.addrs, lr.ttl)
 		return lr, nil
 	})
 	if err != nil {
@@ -249,47 +325,91 @@ func (r *SplitResolver) LookupIP(ctx context.Context, network, host string) ([]n
 	return append([]netip.Addr(nil), res.addrs...), nil
 }
 
-func (r *SplitResolver) doSingleflight(key string, fn func() (lookupResult, error)) (lookupResult, error) {
+func (r *SplitResolver) doSingleflight(ctx context.Context, key string, fn func(context.Context) (lookupResult, error)) (lookupResult, error) {
 	r.flightMu.Lock()
 	if call, ok := r.flights[key]; ok {
 		r.flightMu.Unlock()
-		call.wg.Wait()
-		return call.val, call.err
+		select {
+		case <-call.done:
+			return call.val, call.err
+		case <-ctx.Done():
+			return lookupResult{}, ctx.Err()
+		}
 	}
-	call := &flightCall{}
-	call.wg.Add(1)
+	call := &flightCall{done: make(chan struct{})}
 	r.flights[key] = call
 	r.flightMu.Unlock()
 
-	val, err := fn()
-	call.val = val
-	call.err = err
-	call.wg.Done()
+	go func() {
+		flightCtx, cancel := context.WithTimeout(context.Background(), r.queryTimeout)
+		defer cancel()
 
-	r.flightMu.Lock()
-	delete(r.flights, key)
-	r.flightMu.Unlock()
+		val, err := fn(flightCtx)
+		call.val = val
+		call.err = err
+		close(call.done)
 
-	return val, err
+		r.flightMu.Lock()
+		delete(r.flights, key)
+		r.flightMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-ctx.Done():
+		return lookupResult{}, ctx.Err()
+	}
 }
 
-func (r *SplitResolver) getCached(key string) ([]netip.Addr, bool) {
+func (r *SplitResolver) allowDomainQuery(domain string) bool {
+	if r.perDomainMaxQueries <= 0 {
+		return true
+	}
 	now := r.now()
-	r.cacheMu.RLock()
-	entry, ok := r.cache[key]
-	r.cacheMu.RUnlock()
-	if !ok {
-		return nil, false
-	}
-	if !now.Before(entry.expiresAt) {
-		r.cacheMu.Lock()
-		if cur, exists := r.cache[key]; exists && !now.Before(cur.expiresAt) {
-			delete(r.cache, key)
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	b, ok := r.budgets[domain]
+	if !ok || !now.Before(b.windowStart.Add(r.perDomainWindow)) {
+		if len(r.budgets) >= r.maxCacheEntries {
+			for k, v := range r.budgets {
+				if !now.Before(v.windowStart.Add(r.perDomainWindow)) {
+					delete(r.budgets, k)
+				}
+			}
 		}
-		r.cacheMu.Unlock()
-		return nil, false
+		r.budgets[domain] = domainBudget{windowStart: now, count: 1}
+		return true
 	}
-	return append([]netip.Addr(nil), entry.addrs...), true
+	if b.count >= r.perDomainMaxQueries {
+		return false
+	}
+	b.count++
+	r.budgets[domain] = b
+	return true
+}
+
+func (r *SplitResolver) getCached(key string) ([]netip.Addr, error, bool) {
+	now := r.now()
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+
+	elem, ok := r.cache[key]
+	if !ok {
+		return nil, nil, false
+	}
+	entry := elem.Value.(*cacheEntry)
+	if !now.Before(entry.expiresAt) {
+		r.lru.Remove(elem)
+		delete(r.cache, key)
+		return nil, nil, false
+	}
+	r.lru.MoveToFront(elem)
+	if entry.negative {
+		return nil, entry.negErr, true
+	}
+	return append([]netip.Addr(nil), entry.addrs...), nil, true
 }
 
 func (r *SplitResolver) putCached(key string, addrs []netip.Addr, ttl time.Duration) {
@@ -299,27 +419,59 @@ func (r *SplitResolver) putCached(key string, addrs []netip.Addr, ttl time.Durat
 	if ttl > r.maxTTL {
 		ttl = r.maxTTL
 	}
+	r.putCacheEntry(key, &cacheEntry{
+		key:       key,
+		addrs:     append([]netip.Addr(nil), addrs...),
+		expiresAt: r.now().Add(ttl),
+	})
+}
+
+func (r *SplitResolver) putNegativeCached(key string, err error, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	r.putCacheEntry(key, &cacheEntry{
+		key:       key,
+		expiresAt: r.now().Add(ttl),
+		negative:  true,
+		negErr:    err,
+	})
+}
+
+func (r *SplitResolver) putCacheEntry(key string, entry *cacheEntry) {
 	now := r.now()
 	r.cacheMu.Lock()
-	if len(r.cache) >= maxDNSCacheEntries {
-		for k, v := range r.cache {
-			if !now.Before(v.expiresAt) {
-				delete(r.cache, k)
+	defer r.cacheMu.Unlock()
+
+	if elem, ok := r.cache[key]; ok {
+		elem.Value = entry
+		r.lru.MoveToFront(elem)
+		return
+	}
+
+	elem := r.lru.PushFront(entry)
+	r.cache[key] = elem
+
+	if r.lru.Len() > r.maxCacheEntries {
+		// Evict expired entries first, then LRU tail.
+		for cur := r.lru.Back(); cur != nil && r.lru.Len() > r.maxCacheEntries; {
+			prev := cur.Prev()
+			ce := cur.Value.(*cacheEntry)
+			if !now.Before(ce.expiresAt) {
+				r.lru.Remove(cur)
+				delete(r.cache, ce.key)
 			}
+			cur = prev
 		}
-		// If still over budget after purging expired entries, trim arbitrarily to keep memory bounded.
-		for k := range r.cache {
-			if len(r.cache) < maxDNSCacheEntries {
+		for r.lru.Len() > r.maxCacheEntries {
+			back := r.lru.Back()
+			if back == nil {
 				break
 			}
-			delete(r.cache, k)
+			ce := r.lru.Remove(back).(*cacheEntry)
+			delete(r.cache, ce.key)
 		}
 	}
-	r.cache[key] = cacheEntry{
-		addrs:     append([]netip.Addr(nil), addrs...),
-		expiresAt: now.Add(ttl),
-	}
-	r.cacheMu.Unlock()
 }
 
 func (r *SplitResolver) selectUpstreams(host string) []string {

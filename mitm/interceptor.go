@@ -46,19 +46,29 @@ type Config struct {
 	IdleTimeout     time.Duration
 	EnableHTTP2     bool
 	OnExchange      func(Exchange)
+
+	// WrapRequestBody optionally wraps an outgoing request body stream for
+	// streaming inspection or transformation without full-body RAM buffering.
+	WrapRequestBody func(req *http.Request, body io.ReadCloser) (io.ReadCloser, error)
+
+	// WrapResponseBody optionally wraps an incoming response body stream for
+	// streaming inspection or transformation without full-body RAM buffering.
+	WrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
 }
 
 // Interceptor handles HTTP CONNECT tunnels, performing TLS MITM decryption
 // when appropriate and transparent tunneling for bypassed or non-TLS traffic.
 type Interceptor struct {
-	ca              *CA
-	bypassDomains   map[string]struct{}
-	bypassSuffixes  []string
-	maxCaptureBytes int
-	idleTimeout     time.Duration
-	enableHTTP2     bool
-	onExchange      func(Exchange)
-	seq             atomic.Uint64
+	ca               *CA
+	bypassDomains    map[string]struct{}
+	bypassSuffixes   []string
+	maxCaptureBytes  int
+	idleTimeout      time.Duration
+	enableHTTP2      bool
+	onExchange       func(Exchange)
+	wrapRequestBody  func(req *http.Request, body io.ReadCloser) (io.ReadCloser, error)
+	wrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
+	seq              atomic.Uint64
 }
 
 // NewInterceptor creates an Interceptor from Config.
@@ -90,13 +100,15 @@ func NewInterceptor(cfg Config) *Interceptor {
 	}
 
 	return &Interceptor{
-		ca:              cfg.CA,
-		bypassDomains:   domains,
-		bypassSuffixes:  suffixes,
-		maxCaptureBytes: maxCap,
-		idleTimeout:     idleTimeout,
-		enableHTTP2:     cfg.EnableHTTP2,
-		onExchange:      cfg.OnExchange,
+		ca:               cfg.CA,
+		bypassDomains:    domains,
+		bypassSuffixes:   suffixes,
+		maxCaptureBytes:  maxCap,
+		idleTimeout:      idleTimeout,
+		enableHTTP2:      cfg.EnableHTTP2,
+		onExchange:       cfg.OnExchange,
+		wrapRequestBody:  cfg.WrapRequestBody,
+		wrapResponseBody: cfg.WrapResponseBody,
 	}
 }
 
@@ -181,6 +193,7 @@ func (i *Interceptor) ServeConnect(
 		return
 	}
 
+	tenantID := strings.TrimSpace(r.Header.Get("X-Trecta-Tenant"))
 	nextProtos := []string{"http/1.1"}
 	if i.enableHTTP2 {
 		nextProtos = []string{"h2", "http/1.1"}
@@ -190,7 +203,13 @@ func (i *Interceptor) ServeConnect(
 		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			sni := host
 			if chi != nil && chi.ServerName != "" {
+				if i.ShouldBypass(chi.ServerName) {
+					return nil, fmt.Errorf("mitm: SNI %q is bypassed", chi.ServerName)
+				}
 				sni = chi.ServerName
+			}
+			if tenantID != "" {
+				return i.ca.CertForTenantHost(tenantID, sni)
 			}
 			return i.ca.CertForHost(sni)
 		},
@@ -307,21 +326,28 @@ func (i *Interceptor) serveHTTPSStream(
 			reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
 			outReq.Body = reqCap
 		}
+		if err := i.applyRequestBodyHook(outReq); err != nil {
+			if reqCap != nil {
+				_ = reqCap.Close()
+			}
+			i.writeHTTP1Error(tlsConn, err)
+			return
+		}
 
 		resp, err := rt.RoundTrip(outReq)
-		if reqCap != nil {
-			_ = reqCap.Close()
+		if outReq.Body != nil {
+			_ = outReq.Body.Close()
 		}
 		if err != nil {
-			errResp := &http.Response{
-				StatusCode: http.StatusBadGateway,
-				ProtoMajor: 1,
-				ProtoMinor: 1,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("mitm upstream error: " + err.Error())),
-				Close:      true,
+			i.writeHTTP1Error(tlsConn, err)
+			return
+		}
+
+		if err := i.applyResponseBodyHook(outReq, resp); err != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
 			}
-			_ = errResp.Write(tlsConn)
+			i.writeHTTP1Error(tlsConn, err)
 			return
 		}
 
@@ -449,16 +475,28 @@ func (i *Interceptor) serveHTTP2Stream(
 				reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
 				outReq.Body = reqCap
 			}
+			if err := i.applyRequestBodyHook(outReq); err != nil {
+				if reqCap != nil {
+					_ = reqCap.Close()
+				}
+				http.Error(w, "mitm upstream error: "+err.Error(), http.StatusBadGateway)
+				return
+			}
 
 			resp, err := rt.RoundTrip(outReq)
-			if reqCap != nil {
-				_ = reqCap.Close()
+			if outReq.Body != nil {
+				_ = outReq.Body.Close()
 			}
 			if err != nil {
 				http.Error(w, "mitm upstream error: "+err.Error(), http.StatusBadGateway)
 				return
 			}
 			defer resp.Body.Close()
+
+			if err := i.applyResponseBodyHook(outReq, resp); err != nil {
+				http.Error(w, "mitm upstream error: "+err.Error(), http.StatusBadGateway)
+				return
+			}
 
 			var respCap *captureReadCloser
 			var bodyReader io.Reader = resp.Body
@@ -508,6 +546,46 @@ func (i *Interceptor) serveHTTP2Stream(
 		_ = ln.Close()
 	}()
 	_ = srv.Serve(ln)
+}
+
+func (i *Interceptor) applyRequestBodyHook(outReq *http.Request) error {
+	if i.wrapRequestBody == nil || outReq.Body == nil {
+		return nil
+	}
+	wrapped, err := i.wrapRequestBody(outReq, outReq.Body)
+	if err != nil {
+		return err
+	}
+	if wrapped != nil {
+		outReq.Body = wrapped
+	}
+	return nil
+}
+
+func (i *Interceptor) applyResponseBodyHook(outReq *http.Request, resp *http.Response) error {
+	if i.wrapResponseBody == nil || resp.Body == nil {
+		return nil
+	}
+	wrapped, err := i.wrapResponseBody(outReq, resp, resp.Body)
+	if err != nil {
+		return err
+	}
+	if wrapped != nil {
+		resp.Body = wrapped
+	}
+	return nil
+}
+
+func (i *Interceptor) writeHTTP1Error(conn net.Conn, err error) {
+	errResp := &http.Response{
+		StatusCode: http.StatusBadGateway,
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("mitm upstream error: " + err.Error())),
+		Close:      true,
+	}
+	_ = errResp.Write(conn)
 }
 
 type bufferedConn struct {

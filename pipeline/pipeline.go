@@ -210,10 +210,11 @@ func cloneSubject(s Subject) Subject {
 
 // EventHub broadcasts TrafficEvents to live subscribers without blocking callers.
 type EventHub struct {
-	mu     sync.RWMutex
-	nextID uint64
-	subs   map[uint64]chan TrafficEvent
-	closed atomic.Bool
+	mu      sync.RWMutex
+	nextID  uint64
+	subs    map[uint64]chan TrafficEvent
+	closed  atomic.Bool
+	dropped atomic.Uint64
 }
 
 // NewEventHub initializes a broadcast hub for live TrafficEvent streams.
@@ -266,11 +267,23 @@ func (h *EventHub) Publish(ev TrafficEvent) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, ch := range h.subs {
+		evCopy := ev
+		evCopy.Request.Subject = cloneSubject(ev.Request.Subject)
 		select {
-		case ch <- ev:
+		case ch <- evCopy:
 		default:
+			h.dropped.Add(1)
 		}
 	}
+}
+
+// Dropped returns the total number of subscriber deliveries dropped because a
+// subscriber channel was full.
+func (h *EventHub) Dropped() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.dropped.Load()
 }
 
 // Close disconnects all active subscribers.
