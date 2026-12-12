@@ -28,17 +28,12 @@ import (
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/pool"
-	"github.com/baibeicha/trectacore/process"
 	"github.com/baibeicha/trectacore/router"
 	"github.com/baibeicha/trectacore/ssrf"
 	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/transport/chain"
 	"github.com/baibeicha/trectacore/transport/httpproxy"
-	"github.com/baibeicha/trectacore/transport/shadowsocks"
 	"github.com/baibeicha/trectacore/transport/socks5"
-	"github.com/baibeicha/trectacore/transport/ssh"
-	"github.com/baibeicha/trectacore/transport/trojan"
-	"github.com/baibeicha/trectacore/transport/vless"
 	"github.com/baibeicha/trectacore/vcr"
 )
 
@@ -112,6 +107,33 @@ func WithGeoMatcher(m geo.Matcher) Option {
 	return func(e *Engine) {
 		if m != nil {
 			e.geoMatcher = m
+		}
+	}
+}
+
+// ProcessLookupFunc resolves local socket endpoints to owning OS process metadata.
+type ProcessLookupFunc func(remote, local netip.AddrPort, network string) (router.ProcessInfo, bool)
+
+// WithProcessLookup configures a process attribution lookup function for local connections.
+func WithProcessLookup(fn ProcessLookupFunc) Option {
+	return func(e *Engine) {
+		if fn != nil {
+			e.processLookup = fn
+		}
+	}
+}
+
+// TargetPolicyEnforcer enforces per-subject target access control and egress IP selection.
+type TargetPolicyEnforcer interface {
+	CheckTarget(ctx context.Context, subj pipeline.Subject, network, host string, port uint16) error
+	ResolveEgressIP(ctx context.Context, subj pipeline.Subject) (netip.Addr, bool)
+}
+
+// WithPolicyEnforcer injects a TargetPolicyEnforcer into Engine.
+func WithPolicyEnforcer(enforcer TargetPolicyEnforcer) Option {
+	return func(e *Engine) {
+		if enforcer != nil {
+			e.policyEnforcer = enforcer
 		}
 	}
 }
@@ -341,6 +363,8 @@ type Engine struct {
 	vcrStore        vcr.Store
 	mitmCA          *mitm.CA
 	geoMatcher      geo.Matcher
+	processLookup   ProcessLookupFunc
+	policyEnforcer  TargetPolicyEnforcer
 	state           atomic.Pointer[runtimeState]
 	ring            *pipeline.RingBuffer
 	captures        *captureRing
@@ -369,26 +393,31 @@ type Engine struct {
 	managedWG        sync.WaitGroup
 }
 
-// DefaultRegistry returns a transport.Registry pre-populated with built-in
-// "direct", "block", "http", "https", "socks5", "trojan", "vless", "ssh",
-// and "shadowsocks"/"ss" transports.
-func DefaultRegistry() *transport.Registry {
+// CoreRegistry returns a transport.Registry pre-populated with the core
+// built-in "direct", "block", "http", "https", and "socks5" transports.
+func CoreRegistry() *transport.Registry {
 	reg := transport.NewRegistry()
 	httpproxy.Register(reg)
 	socks5.Register(reg)
-	trojan.Register(reg)
-	vless.Register(reg)
-	ssh.Register(reg)
-	shadowsocks.Register(reg)
 	return reg
 }
 
-// DefaultInboundRegistry returns an inbound.Registry pre-populated with built-in
-// "mixed", "http", "https-proxy", "https", and "trojan" listener factories.
+// CoreInboundRegistry returns an inbound.Registry pre-populated with the core
+// built-in "mixed", "http", "https-proxy", and "https" listener factories.
+func CoreInboundRegistry() *inbound.Registry {
+	return inbound.NewRegistry()
+}
+
+// DefaultRegistry delegates to CoreRegistry for the core transport set.
+// Use presets.DefaultRegistry for the full DPI transport set.
+func DefaultRegistry() *transport.Registry {
+	return CoreRegistry()
+}
+
+// DefaultInboundRegistry delegates to CoreInboundRegistry for the core listener set.
+// Use presets.DefaultInboundRegistry for the full listener set.
 func DefaultInboundRegistry() *inbound.Registry {
-	reg := inbound.NewRegistry()
-	trojan.RegisterInbound(reg)
-	return reg
+	return CoreInboundRegistry()
 }
 
 // New validates cfg and constructs a ready-to-use Engine.
@@ -397,8 +426,8 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		cfg = DefaultConfig()
 	}
 	e := &Engine{
-		registry:        DefaultRegistry(),
-		inboundRegistry: DefaultInboundRegistry(),
+		registry:        CoreRegistry(),
+		inboundRegistry: CoreInboundRegistry(),
 		ring:            pipeline.NewRingBuffer(cfg.RingBufferSize),
 		captures:        newCaptureRing(cfg.RingBufferSize),
 		hub:             pipeline.NewEventHub(),
@@ -857,7 +886,12 @@ func (e *Engine) ListenAndServe(ctx context.Context) error {
 func (e *Engine) buildInboundServer(cfg ListenerConfig, guard *ssrf.Guard) (inbound.ListenerServer, error) {
 	reg := e.inboundRegistry
 	if reg == nil {
-		reg = DefaultInboundRegistry()
+		reg = CoreInboundRegistry()
+	}
+	if cfg.Egress == nil {
+		if st := e.state.Load(); st != nil && st.cfg != nil && st.cfg.Egress != nil {
+			cfg.Egress = st.cfg.Egress
+		}
 	}
 	return reg.Build(InboundSpec(cfg, e, guard))
 }
@@ -1172,7 +1206,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	}
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 	start := time.Now()
-	in := buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
+	in := e.buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
 
 	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
 	meta := pipeline.RequestMeta{
@@ -1195,6 +1229,12 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 		e.recordBlocked(meta, outboundName, blockErr)
 		return nil, blockErr
 	}
+	if e.policyEnforcer != nil {
+		if err := e.policyEnforcer.CheckTarget(ctx, subj, "udp", host, uint16(portNum)); err != nil {
+			e.recordBlocked(meta, outboundName, err)
+			return nil, err
+		}
+	}
 
 	if obCfg, ok := st.outboundCfgs[outboundName]; ok && strings.EqualFold(obCfg.Type, "direct") {
 		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil && st.guard != nil {
@@ -1203,6 +1243,11 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 				return nil, err
 			}
 		}
+	}
+	dialer, _, err = e.resolveDirectDialer(ctx, st, outboundName, dialer, subj)
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		return nil, err
 	}
 
 	e.totalReqs.Add(1)
@@ -1483,7 +1528,7 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	host := req.URL.Hostname()
 	port := resolvePort(req.URL.Scheme, req.URL.Port())
-	in := buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
+	in := rt.engine.buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
 
 	st, outboundName, dialer, err := rt.engine.resolveOutbound(req.Context(), in)
 	meta := pipeline.RequestMeta{
@@ -1509,8 +1554,19 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		rt.engine.recordBlocked(meta, outboundName, blockErr)
 		return nil, blockErr
 	}
+	if rt.engine.policyEnforcer != nil {
+		if err := rt.engine.policyEnforcer.CheckTarget(req.Context(), subj, "tcp", host, port); err != nil {
+			rt.engine.recordBlocked(meta, outboundName, err)
+			return nil, err
+		}
+	}
+	dialer, transportKey, err := rt.engine.resolveDirectDialer(req.Context(), st, outboundName, dialer, subj)
+	if err != nil {
+		rt.engine.recordBlocked(meta, outboundName, err)
+		return nil, err
+	}
 
-	baseRT := st.getOrCreateTransport(outboundName, dialer)
+	baseRT := st.getOrCreateTransport(transportKey, dialer)
 
 	effectiveRT := wrapRoundTripper(st, baseRT)
 
@@ -1549,7 +1605,7 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	}
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 
-	in := buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
+	in := e.buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
 	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
@@ -1571,6 +1627,17 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
 		e.recordBlocked(meta, outboundName, blockErr)
 		return nil, outboundName, blockErr
+	}
+	if e.policyEnforcer != nil {
+		if err := e.policyEnforcer.CheckTarget(ctx, subj, network, host, uint16(portNum)); err != nil {
+			e.recordBlocked(meta, outboundName, err)
+			return nil, outboundName, err
+		}
+	}
+	dialer, _, err = e.resolveDirectDialer(ctx, st, outboundName, dialer, subj)
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		return nil, outboundName, err
 	}
 
 	e.totalReqs.Add(1)
@@ -1698,7 +1765,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 	host, portStr, _ := net.SplitHostPort(target)
 	portNum, _ := strconv.ParseUint(portStr, 10, 16)
 
-	in := buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
+	in := e.buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
 	st, outboundName, dialer, err := e.resolveOutbound(r.Context(), in)
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
@@ -1722,6 +1789,19 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
 		e.recordBlocked(meta, outboundName, blockErr)
 		http.Error(w, blockErr.Error(), http.StatusForbidden)
+		return
+	}
+	if e.policyEnforcer != nil {
+		if err := e.policyEnforcer.CheckTarget(r.Context(), subj, "tcp", host, uint16(portNum)); err != nil {
+			e.recordBlocked(meta, outboundName, err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
+	dialer, _, err = e.resolveDirectDialer(r.Context(), st, outboundName, dialer, subj)
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -2186,6 +2266,21 @@ func buildRuntimeState(
 		cfg = cloneConfigForHardening(cfg)
 		if err := HardenPublicServerConfig(cfg); err != nil {
 			return nil, err
+		}
+	}
+	if cfg.Egress != nil {
+		for _, ln := range cfg.Listeners {
+			if ln.Egress == nil {
+				if !hasPublicListener {
+					cfg = cloneConfigForHardening(cfg)
+				}
+				for i := range cfg.Listeners {
+					if cfg.Listeners[i].Egress == nil {
+						cfg.Listeners[i].Egress = cfg.Egress
+					}
+				}
+				break
+			}
 		}
 	}
 	mode, err := NormalizeMode(cfg.Mode)
@@ -2723,7 +2818,28 @@ func toRouterMatchOnly(m MatchRule) router.RuleSpec {
 	}
 }
 
-func buildRouterInput(
+func (e *Engine) resolveDirectDialer(ctx context.Context, st *runtimeState, outboundName string, dialer transport.Dialer, subj pipeline.Subject) (transport.Dialer, string, error) {
+	if e.policyEnforcer == nil {
+		return dialer, outboundName, nil
+	}
+	obCfg, ok := st.outboundCfgs[outboundName]
+	if !ok || !strings.EqualFold(obCfg.Type, "direct") {
+		return dialer, outboundName, nil
+	}
+	egressIP, ok := e.policyEnforcer.ResolveEgressIP(ctx, subj)
+	if !ok || !egressIP.IsValid() {
+		return dialer, outboundName, nil
+	}
+	spec := OutboundSpec(obCfg, st.cfg.DialTimeout, st.guard, e.dialerControl(st.guard), e.dialerControl(nil), st.resolver)
+	spec.LocalAddr = egressIP.String()
+	dd, err := transport.NewDirectDialer(spec)
+	if err != nil {
+		return nil, outboundName, err
+	}
+	return wrapDialerWithChaos(st.chaos, dd), outboundName + "@" + egressIP.String(), nil
+}
+
+func (e *Engine) buildRouterInput(
 	ctx context.Context,
 	subj pipeline.Subject,
 	protocol, network, host string,
@@ -2749,10 +2865,10 @@ func buildRouterInput(
 	if remoteAddr != "" {
 		if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
 			in.ClientIP = ap.Addr()
-			if ap.Addr().IsLoopback() && ctx != nil {
+			if e != nil && e.processLookup != nil && ap.Addr().IsLoopback() && ctx != nil {
 				if la, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
 					if lap, err := netip.ParseAddrPort(la.String()); err == nil {
-						if proc, ok := process.LookupByConn(ap, lap, "tcp"); ok {
+						if proc, ok := e.processLookup(ap, lap, "tcp"); ok {
 							in.Process = proc
 						}
 					}

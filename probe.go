@@ -265,7 +265,7 @@ func resolveProbeDialer(ctx context.Context, st *runtimeState, outboundName, tes
 			path = u.Path
 			port = resolvePort(u.Scheme, u.Port())
 		}
-		in := buildRouterInput(ctx, pipeline.Subject{}, "http", "tcp", host, port, http.MethodGet, testURL, path, nil, "")
+		in := (*Engine)(nil).buildRouterInput(ctx, pipeline.Subject{}, "http", "tcp", host, port, http.MethodGet, testURL, path, nil, "")
 		hops, err := g.Resolve(in, st.validOutbounds)
 		if err != nil {
 			return nil, fmt.Errorf("trectacore: resolve graph %q: %w", outboundName, err)

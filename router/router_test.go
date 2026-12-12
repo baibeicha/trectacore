@@ -11,7 +11,6 @@ import (
 
 	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/pipeline"
-	"github.com/baibeicha/trectacore/process"
 )
 
 func TestRouterAuthorizeAndMatch(t *testing.T) {
@@ -174,7 +173,7 @@ func TestRouterExtendedPredicates(t *testing.T) {
 	// 4. AllOf + AnyOf + Not + ProcessNames + ProcessPaths (wildcard)
 	if got := r.Match(Input{
 		Host: "example.com",
-		Process: process.Info{
+		Process: ProcessInfo{
 			PID:  1234,
 			Name: "chrome.exe",
 			Path: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
@@ -186,7 +185,7 @@ func TestRouterExtendedPredicates(t *testing.T) {
 	// ProcessPaths regex + Not guard
 	if got := r.Match(Input{
 		Host: "localhost",
-		Process: process.Info{
+		Process: ProcessInfo{
 			PID:  1235,
 			Name: "chrome",
 			Path: "/usr/bin/google-chrome",

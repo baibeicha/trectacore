@@ -17,7 +17,6 @@ import (
 
 	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/pipeline"
-	"github.com/baibeicha/trectacore/process"
 )
 
 const maxGraphDepth = 64
@@ -72,6 +71,13 @@ type RuleSpec struct {
 	compiled *compiledRule
 }
 
+// ProcessInfo describes the OS process owning a network socket.
+type ProcessInfo struct {
+	PID  uint32
+	Name string
+	Path string
+}
+
 // Input holds normalized attributes used for authorization and routing.
 type Input struct {
 	Subject       pipeline.Subject
@@ -86,7 +92,7 @@ type Input struct {
 	Path          string
 	Headers       http.Header
 	ClientIP      netip.Addr
-	Process       process.Info
+	Process       ProcessInfo
 }
 
 // GraphNode represents a single routing decision node in a routing DAG.
