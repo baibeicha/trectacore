@@ -783,3 +783,31 @@ func TestSplitResolverOnResolvedIPHook(t *testing.T) {
 		t.Fatalf("expected 2 upstream hits (blocked IP not cached), got %d", hits.Load())
 	}
 }
+
+func TestSplitResolverDoHBlocksRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	dohSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer dohSrv.Close()
+
+	r, err := NewSplitResolver(Config{
+		DefaultUpstreams: []string{dohSrv.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewSplitResolver: %v", err)
+	}
+	_, err = r.LookupIP(context.Background(), "ip4", "example.com")
+	if err == nil {
+		t.Fatal("expected error when DoH server returns 302 redirect")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on redirect target, got %d", targetHits.Load())
+	}
+}

@@ -49,6 +49,12 @@ type Backend interface {
 	DialPacket(ctx context.Context, subj pipeline.Subject) (net.PacketConn, error)
 }
 
+// PacketTargetResolver optionally resolves and validates a SOCKS5 UDP datagram
+// target against routing, policy, SSRF guard, and SplitResolver before forwarding.
+type PacketTargetResolver interface {
+	ResolvePacketTarget(ctx context.Context, subj pipeline.Subject, host string, port uint16) (*net.UDPAddr, error)
+}
+
 // PeekConn wraps a net.Conn with a *bufio.Reader so initial bytes can be
 // inspected via Peek without consuming them, and subsequent Read calls drain
 // the buffered bytes first.
@@ -391,6 +397,7 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 	}
 
 	pc := NewPeekConn(conn)
+	_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	first, err := pc.Peek(1)
 	if err != nil {
 		_ = pc.Close()
@@ -418,11 +425,13 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 				_ = pc.Close()
 				return errors.New("inbound: legacy protocol H2C disabled")
 			}
+			_ = pc.SetReadDeadline(time.Time{})
 			return m.serveHTTP(ctx, pc, true)
 		}
 	}
 
 	if ok, err := looksLikeHTTP(pc); err == nil && ok {
+		_ = pc.SetReadDeadline(time.Time{})
 		return m.serveHTTP(ctx, pc, false)
 	}
 

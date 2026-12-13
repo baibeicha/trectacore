@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -77,6 +78,7 @@ func (m *Mixed) serveSOCKS4(ctx context.Context, pc *PeekConn) error {
 	})
 	defer unregister()
 
+	_ = pc.SetReadDeadline(time.Time{})
 	return relayConn(tunnelCtx, pc, targetConn)
 }
 

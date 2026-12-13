@@ -578,15 +578,47 @@ func TestMixedSOCKS5UDPAssociate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read udp: %v", err)
 	}
-	srcAddr, gotPayload, ok := parseSOCKS5UDPPacket(respBuf[:n])
+	_, srcIP, srcPort, gotPayload, ok := parseSOCKS5UDPPacket(respBuf[:n])
 	if !ok {
 		t.Fatalf("failed to parse SOCKS5 UDP response packet")
 	}
+	srcAddr := &net.UDPAddr{IP: srcIP, Port: int(srcPort)}
 	if srcAddr.String() != echoAddr.String() {
 		t.Fatalf("srcAddr = %s, want %s", srcAddr, echoAddr)
 	}
 	if !bytes.Equal(gotPayload, payload) {
 		t.Fatalf("udp payload = %q, want %q", gotPayload, payload)
+	}
+}
+
+type muxDeadlineConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *muxDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func TestMixedServeConnSetsHandshakeDeadline(t *testing.T) {
+	m := NewMixed(&mockBackend{})
+	c1, c2 := net.Pipe()
+	dc := &muxDeadlineConn{Conn: c1}
+	done := make(chan error, 1)
+	go func() {
+		done <- m.ServeConn(context.Background(), dc)
+	}()
+	_ = c2.Close()
+	<-done
+
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if len(dc.deadlines) == 0 || dc.deadlines[0].IsZero() {
+		t.Fatalf("expected non-zero handshake SetReadDeadline, got %v", dc.deadlines)
 	}
 }
 

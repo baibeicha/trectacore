@@ -1,10 +1,12 @@
 package mitm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -231,3 +233,86 @@ func (r *replaceReadCloser) Read(p []byte) (int, error) {
 }
 
 func (r *replaceReadCloser) Close() error { return r.rc.Close() }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestInterceptorCheckRequestBlocksSpoofedHost(t *testing.T) {
+	ca, err := GenerateCA("Trecta MITM Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	var upstreamCalls int
+	ic := NewInterceptor(Config{
+		CA: ca,
+		CheckRequest: func(_ context.Context, req *http.Request) error {
+			if req.URL.Hostname() == "127.0.0.1" {
+				return errors.New("ssrf blocked")
+			}
+			return nil
+		},
+	})
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		ic.ServeConnect(w, r, nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			upstreamCalls++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}))
+	}))
+	defer proxySrv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(proxySrv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := io.WriteString(conn, "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n"); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	connectResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	connectResp.Body.Close()
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         "allowed.example",
+		InsecureSkipVerify: true,
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+	defer tlsConn.Close()
+
+	if _, err := io.WriteString(tlsConn, "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"); err != nil {
+		t.Fatalf("write inner request: %v", err)
+	}
+	innerResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read inner response: %v", err)
+	}
+	innerResp.Body.Close()
+	if innerResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("inner response status = %d, want 403", innerResp.StatusCode)
+	}
+	if upstreamCalls != 0 {
+		t.Fatalf("expected 0 upstream RoundTrip calls, got %d", upstreamCalls)
+	}
+}

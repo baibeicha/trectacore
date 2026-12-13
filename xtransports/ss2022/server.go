@@ -24,11 +24,34 @@ import (
 )
 
 const (
-	udpSessionIdleTimeout = 2 * time.Minute
-	udpCleanupInterval    = 30 * time.Second
-	udpReplayWindowWords  = 16 // 16 * 64 = 1024 packet IDs
-	udpReplayWindowSize   = udpReplayWindowWords * 64
-	maxReplaySessions     = 65536
+	defaultHandshakeTimeout = 10 * time.Second
+	udpSessionIdleTimeout   = 2 * time.Minute
+	udpCleanupInterval      = 30 * time.Second
+	udpReplayWindowWords    = 16 // 16 * 64 = 1024 packet IDs
+	udpReplayWindowSize     = udpReplayWindowWords * 64
+	maxReplaySessions       = 65536
+	udpPacketWorkers        = 8
+	udpPacketQueueSize      = 256
+)
+
+var (
+	ss2022StreamBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, maxChunkSize+64)
+			return &b
+		},
+	}
+	ss2022WriteBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	ss2022UDPBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 65535)
+			return &b
+		},
+	}
 )
 
 // RegisterInbound registers "ss2022" and all supported "2022-blake3-*" inbound
@@ -429,6 +452,8 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	defer stopCancel()
 	defer func() { _ = raw.Close() }()
 
+	_ = raw.SetReadDeadline(time.Now().Add(defaultHandshakeTimeout))
+
 	// 1. Read client request salt + fixed header.
 	reqSalt := make([]byte, s.spec.saltSize)
 	if _, err := io.ReadFull(raw, reqSalt); err != nil {
@@ -537,6 +562,7 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 		nowFunc:  s.nowFunc,
 	}
 
+	_ = raw.SetReadDeadline(time.Time{})
 	_ = relayConn(ctx, srvConn, targetConn)
 }
 
@@ -568,12 +594,16 @@ func (c *serverStreamConn) Read(p []byte) (int, error) {
 	}
 
 	overhead := c.readAEAD.Overhead()
+	bufPtr := ss2022StreamBufPool.Get().(*[]byte)
+	defer ss2022StreamBufPool.Put(bufPtr)
+	scratch := *bufPtr
+
 	for {
-		encLen := make([]byte, 2+overhead)
+		encLen := scratch[:2+overhead]
 		if _, err := io.ReadFull(c.Conn, encLen); err != nil {
 			return 0, err
 		}
-		lenPlain, err := c.readAEAD.Open(nil, c.rNonce[:], encLen, nil)
+		lenPlain, err := c.readAEAD.Open(encLen[:0], c.rNonce[:], encLen, nil)
 		if err != nil {
 			return 0, fmt.Errorf("ss2022: decrypt chunk length: %w", err)
 		}
@@ -583,11 +613,17 @@ func (c *serverStreamConn) Read(p []byte) (int, error) {
 		if payloadLen == 0 {
 			continue
 		}
-		encPayload := make([]byte, payloadLen+overhead)
+		need := payloadLen + overhead
+		var encPayload []byte
+		if need <= cap(scratch) {
+			encPayload = scratch[:need]
+		} else {
+			encPayload = make([]byte, need)
+		}
 		if _, err := io.ReadFull(c.Conn, encPayload); err != nil {
 			return 0, err
 		}
-		plain, err := c.readAEAD.Open(nil, c.rNonce[:], encPayload, nil)
+		plain, err := c.readAEAD.Open(encPayload[:0], c.rNonce[:], encPayload, nil)
 		if err != nil {
 			return 0, fmt.Errorf("ss2022: decrypt chunk payload: %w", err)
 		}
@@ -605,7 +641,19 @@ func (c *serverStreamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	var out bytes.Buffer
+	out := ss2022WriteBufPool.Get().(*bytes.Buffer)
+	out.Reset()
+	defer func() {
+		if out.Cap() <= 128*1024 {
+			out.Reset()
+			ss2022WriteBufPool.Put(out)
+		}
+	}()
+
+	sealPtr := ss2022StreamBufPool.Get().(*[]byte)
+	defer ss2022StreamBufPool.Put(sealPtr)
+	sealScratch := *sealPtr
+
 	total := 0
 
 	if c.writeAEAD == nil {
@@ -631,20 +679,19 @@ func (c *serverStreamConn) Write(p []byte) (int, error) {
 		copy(respFixed[9:9+c.spec.saltSize], c.reqSalt)
 		binary.BigEndian.PutUint16(respFixed[9+c.spec.saltSize:], uint16(len(initChunk)))
 
-		overhead := aead.Overhead()
 		out.Write(srvSalt)
-		out.Write(aead.Seal(make([]byte, 0, respFixedLen+overhead), c.wNonce[:], respFixed, nil))
+		out.Write(aead.Seal(sealScratch[:0], c.wNonce[:], respFixed, nil))
 		incrementNonce(&c.wNonce)
 
 		if len(initChunk) > 0 {
-			out.Write(aead.Seal(make([]byte, 0, len(initChunk)+overhead), c.wNonce[:], initChunk, nil))
+			sealed := aead.Seal(sealScratch[:0], c.wNonce[:], initChunk, nil)
+			out.Write(sealed)
 			incrementNonce(&c.wNonce)
 			total += len(initChunk)
 			p = p[len(initChunk):]
 		}
 	}
 
-	overhead := c.writeAEAD.Overhead()
 	for len(p) > 0 {
 		chunk := p
 		if len(chunk) > maxChunkSize {
@@ -652,10 +699,10 @@ func (c *serverStreamConn) Write(p []byte) (int, error) {
 		}
 		var lenBuf [2]byte
 		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(chunk)))
-		out.Write(c.writeAEAD.Seal(make([]byte, 0, 2+overhead), c.wNonce[:], lenBuf[:], nil))
+		out.Write(c.writeAEAD.Seal(sealScratch[:0], c.wNonce[:], lenBuf[:], nil))
 		incrementNonce(&c.wNonce)
 
-		out.Write(c.writeAEAD.Seal(make([]byte, 0, len(chunk)+overhead), c.wNonce[:], chunk, nil))
+		out.Write(c.writeAEAD.Seal(sealScratch[:0], c.wNonce[:], chunk, nil))
 		incrementNonce(&c.wNonce)
 
 		total += len(chunk)
@@ -834,28 +881,18 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 		}
 	}()
 
-	defer func() {
-		cancelLoop()
-		sessMu.Lock()
-		for k, sess := range sessions {
-			_ = sess.outPkt.Close()
-			delete(sessions, k)
-		}
-		sessMu.Unlock()
-		sessWg.Wait()
-	}()
+	type udpPacketJob struct {
+		bufPtr     *[]byte
+		n          int
+		clientAddr net.Addr
+	}
+	pktQueue := make(chan udpPacketJob, udpPacketQueueSize)
 
-	buf := make([]byte, 65535)
-	for {
-		n, clientAddr, err := pc.ReadFrom(buf)
-		if err != nil {
-			if s.closed.Load() || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
+	processPacket := func(job udpPacketJob) {
+		defer ss2022UDPBufPool.Put(job.bufPtr)
+		pkt := (*job.bufPtr)[:job.n]
+		clientAddr := job.clientAddr
 
-		pkt := buf[:n]
 		var (
 			clientSID   uint64
 			packetID    uint64
@@ -875,33 +912,33 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 			}
 		}
 		if !opened {
-			continue
+			return
 		}
 
 		if len(body) < 1+8+2 || body[0] != streamTypeClient {
-			continue
+			return
 		}
 		now := s.nowFunc()
 		ts := int64(binary.BigEndian.Uint64(body[1:9]))
 		if diff := now.Unix() - ts; diff > maxTimestampDrift || diff < -maxTimestampDrift {
-			continue
+			return
 		}
 		if !replayMap.Allow(clientSID, packetID, now.Unix()) {
-			continue
+			return
 		}
 
 		padLen := int(binary.BigEndian.Uint16(body[9:11]))
 		if len(body) < 11+padLen {
-			continue
+			return
 		}
 		dstAddr, payload, err := decodeAddr(body[11+padLen:])
 		if err != nil {
-			continue
+			return
 		}
 
 		resolvedDst, err := s.resolveAndCheckUDPTarget(loopCtx, dstAddr)
 		if err != nil {
-			continue
+			return
 		}
 
 		key := udpSessionKey{
@@ -911,7 +948,11 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 
 		sessMu.Lock()
 		sess, exists := sessions[key]
-		if !exists {
+		if exists {
+			sess.lastActive.Store(now.UnixNano())
+			sessMu.Unlock()
+		} else {
+			sessMu.Unlock()
 			subj := pipeline.Subject{
 				ID:         matchedUser.id,
 				AuthMethod: "ss2022",
@@ -919,16 +960,14 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 			}
 			outPkt, dialErr := s.backend.DialPacket(loopCtx, subj)
 			if dialErr != nil {
-				sessMu.Unlock()
-				continue
+				return
 			}
 			var srvSIDBuf [8]byte
 			if _, randErr := rand.Read(srvSIDBuf[:]); randErr != nil {
 				_ = outPkt.Close()
-				sessMu.Unlock()
-				continue
+				return
 			}
-			sess = &udpSession{
+			newSess := &udpSession{
 				key:        key,
 				outPkt:     outPkt,
 				clientAddr: clientAddr,
@@ -936,17 +975,65 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 				serverSID:  binary.BigEndian.Uint64(srvSIDBuf[:]),
 				psk:        matchedUser.psk,
 			}
-			sess.lastActive.Store(now.UnixNano())
-			sessions[key] = sess
+			newSess.lastActive.Store(now.UnixNano())
 
-			sessWg.Add(1)
-			go s.relayUDPReplies(loopCtx, pc, sess, &sessMu, sessions, &sessWg)
-		} else {
-			sess.lastActive.Store(now.UnixNano())
+			sessMu.Lock()
+			if existing, ok := sessions[key]; ok {
+				sess = existing
+				sess.lastActive.Store(now.UnixNano())
+				sessMu.Unlock()
+				_ = outPkt.Close()
+			} else {
+				sess = newSess
+				sessions[key] = sess
+				sessWg.Add(1)
+				sessMu.Unlock()
+				go s.relayUDPReplies(loopCtx, pc, sess, &sessMu, sessions, &sessWg)
+			}
 		}
-		sessMu.Unlock()
 
 		_, _ = sess.outPkt.WriteTo(payload, resolvedDst)
+	}
+
+	var workerWg sync.WaitGroup
+	for w := 0; w < udpPacketWorkers; w++ {
+		workerWg.Add(1)
+		go func() {
+			defer workerWg.Done()
+			for job := range pktQueue {
+				processPacket(job)
+			}
+		}()
+	}
+
+	defer func() {
+		close(pktQueue)
+		workerWg.Wait()
+		cancelLoop()
+		sessMu.Lock()
+		for k, sess := range sessions {
+			_ = sess.outPkt.Close()
+			delete(sessions, k)
+		}
+		sessMu.Unlock()
+		sessWg.Wait()
+	}()
+
+	for {
+		bufPtr := ss2022UDPBufPool.Get().(*[]byte)
+		n, clientAddr, err := pc.ReadFrom(*bufPtr)
+		if err != nil {
+			ss2022UDPBufPool.Put(bufPtr)
+			if s.closed.Load() || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		select {
+		case pktQueue <- udpPacketJob{bufPtr: bufPtr, n: n, clientAddr: clientAddr}:
+		default:
+			ss2022UDPBufPool.Put(bufPtr)
+		}
 	}
 }
 
@@ -968,7 +1055,18 @@ func (s *Server) relayUDPReplies(
 		sessMu.Unlock()
 	}()
 
-	buf := make([]byte, 65535)
+	bufPtr := ss2022UDPBufPool.Get().(*[]byte)
+	defer ss2022UDPBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	respBody := ss2022WriteBufPool.Get().(*bytes.Buffer)
+	defer func() {
+		if respBody.Cap() <= 128*1024 {
+			respBody.Reset()
+			ss2022WriteBufPool.Put(respBody)
+		}
+	}()
+
 	for {
 		n, srcAddr, err := sess.outPkt.ReadFrom(buf)
 		if err != nil || ctx.Err() != nil {
@@ -985,7 +1083,7 @@ func (s *Server) relayUDPReplies(
 		now := s.nowFunc()
 		sess.lastActive.Store(now.UnixNano())
 
-		var respBody bytes.Buffer
+		respBody.Reset()
 		respBody.WriteByte(streamTypeServer)
 		var tsBuf [8]byte
 		binary.BigEndian.PutUint64(tsBuf[:], uint64(now.Unix()))

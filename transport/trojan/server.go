@@ -276,7 +276,7 @@ func buildServerTLSConfig(spec *inbound.TLSSpec) (*tls.Config, error) {
 			cfg.ClientAuth = tls.VerifyClientCertIfGiven
 		}
 	} else if spec.RequireClientCert {
-		cfg.ClientAuth = tls.RequireAnyClientCert
+		return nil, errors.New("trojan: RequireClientCert requires ClientCA or ClientCAPEM")
 	}
 
 	return cfg, nil
@@ -374,6 +374,8 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	cur := raw
 	defer func() { _ = cur.Close() }()
 
+	_ = cur.SetReadDeadline(time.Now().Add(10 * time.Second))
+
 	if s.tlsCfg != nil {
 		tlsConn := tls.Server(cur, s.tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -444,8 +446,9 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 
-	// Valid Trojan header parsed; release replay buffer.
+	// Valid Trojan header parsed; release replay buffer and clear handshake deadline.
 	rr.buf = nil
+	_ = cur.SetReadDeadline(time.Time{})
 
 	subj := pipeline.Subject{
 		ID:         user.id,

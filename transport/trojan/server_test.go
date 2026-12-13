@@ -586,3 +586,58 @@ func (c *countingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.writes.Add(1)
 	return c.PacketConn.WriteTo(p, addr)
 }
+
+func TestServerConfigRequireClientCertWithoutCAReturnsError(t *testing.T) {
+	certPEM, keyPEM := selfSignedPEM(t)
+	_, err := NewServer(ServerConfig{
+		Password: "pw",
+		Backend:  &mockInboundBackend{},
+		TLS: &inbound.TLSSpec{
+			Enabled:           true,
+			CertPEM:           certPEM,
+			KeyPEM:            keyPEM,
+			RequireClientCert: true,
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error when RequireClientCert is true without ClientCA or ClientCAPEM")
+	}
+}
+
+type trojanDeadlineConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *trojanDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func TestTrojanServerHandshakeDeadline(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		Password: "pw",
+		Backend:  &mockInboundBackend{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	c1, c2 := net.Pipe()
+	dc := &trojanDeadlineConn{Conn: c1}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleConn(context.Background(), dc)
+	}()
+	_ = c2.Close()
+	<-done
+
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if len(dc.deadlines) == 0 || dc.deadlines[0].IsZero() {
+		t.Fatalf("expected non-zero handshake SetReadDeadline, got %v", dc.deadlines)
+	}
+}

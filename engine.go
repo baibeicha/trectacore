@@ -102,6 +102,19 @@ func WithMITMCA(ca *mitm.CA) Option {
 	}
 }
 
+// WithMITMConfig injects a base mitm.Config for MITM TLS interception.
+// Fields such as WrapRequestBody, WrapResponseBody, CheckRequest, IdleTimeout,
+// EnableHTTP2, OnExchange, and CA are applied when MITM is enabled.
+func WithMITMConfig(cfg mitm.Config) Option {
+	return func(e *Engine) {
+		cp := cfg
+		e.mitmConfig = &cp
+		if cfg.CA != nil && e.mitmCA == nil {
+			e.mitmCA = cfg.CA
+		}
+	}
+}
+
 // WithGeoMatcher injects a custom geo.Matcher for GeoIP and GeoSite routing.
 func WithGeoMatcher(m geo.Matcher) Option {
 	return func(e *Engine) {
@@ -362,6 +375,7 @@ type Engine struct {
 	inboundRegistry *inbound.Registry
 	vcrStore        vcr.Store
 	mitmCA          *mitm.CA
+	mitmConfig      *mitm.Config
 	geoMatcher      geo.Matcher
 	processLookup   ProcessLookupFunc
 	policyEnforcer  TargetPolicyEnforcer
@@ -439,7 +453,7 @@ func New(cfg *Config, opts ...Option) (*Engine, error) {
 		}
 	}
 
-	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.geoMatcher, e.captures.push, e.dialerControl)
+	st, err := buildRuntimeState(cfg, e.registry, e.vcrStore, e.mitmCA, e.mitmConfig, e.geoMatcher, e.captures.push, e.dialerControl)
 	if err != nil {
 		e.hub.Close()
 		return nil, err
@@ -632,11 +646,12 @@ func (e *Engine) Reload(cfg *Config) error {
 	e.mu.Lock()
 	vcrStore := e.vcrStore
 	mitmCA := e.mitmCA
+	mitmConfig := e.mitmConfig
 	geoMatcher := e.geoMatcher
 	listenActive := e.listenActive
 	e.mu.Unlock()
 
-	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, geoMatcher, e.captures.push, e.dialerControl)
+	st, err := buildRuntimeState(cfg, e.registry, vcrStore, mitmCA, mitmConfig, geoMatcher, e.captures.push, e.dialerControl)
 	if err != nil {
 		return err
 	}
@@ -1194,6 +1209,96 @@ func (e *Engine) DialPacket(ctx context.Context, subj pipeline.Subject) (net.Pac
 	return lc.ListenPacket(ctx, "udp", ":0")
 }
 
+// ResolvePacketTarget implements inbound.PacketTargetResolver, validating every
+// SOCKS5 UDP datagram target against router rules, denied ports, policyEnforcer,
+// SplitResolver, and ssrf.Guard before WriteTo.
+func (e *Engine) ResolvePacketTarget(ctx context.Context, subj pipeline.Subject, host string, port uint16) (*net.UDPAddr, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || port == 0 {
+		return nil, fmt.Errorf("%w: invalid udp target %q:%d", ssrf.ErrBlocked, host, port)
+	}
+
+	start := time.Now()
+	in := e.buildRouterInput(ctx, subj, "udp", "udp", host, port, "", "", "", nil, "")
+	st, outboundName, _, err := e.resolveOutbound(ctx, in)
+	meta := pipeline.RequestMeta{
+		ID:          e.nextID(),
+		Protocol:    "udp",
+		Host:        host,
+		Port:        port,
+		Subject:     subj,
+		ProcessPID:  in.Process.PID,
+		ProcessName: in.Process.Name,
+		ProcessPath: in.Process.Path,
+		StartedAt:   start,
+	}
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		return nil, err
+	}
+	if st.guard != nil && st.guard.HasDeniedPort(port) {
+		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, port)
+		e.recordBlocked(meta, outboundName, blockErr)
+		return nil, blockErr
+	}
+	if e.policyEnforcer != nil {
+		if err := e.policyEnforcer.CheckTarget(ctx, subj, "udp", host, port); err != nil {
+			e.recordBlocked(meta, outboundName, err)
+			return nil, err
+		}
+	}
+
+	if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+		ip = ip.Unmap()
+		if st.guard != nil {
+			if err := st.guard.CheckAddrPort(netip.AddrPortFrom(ip, port)); err != nil {
+				e.recordBlocked(meta, outboundName, err)
+				return nil, err
+			}
+		}
+		return &net.UDPAddr{IP: ip.AsSlice(), Port: int(port)}, nil
+	}
+
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var addrs []netip.Addr
+	if st.resolver != nil {
+		addrs, err = st.resolver.LookupIP(qctx, "ip", host)
+	} else {
+		addrs, err = net.DefaultResolver.LookupNetIP(qctx, "ip", host)
+	}
+	if err != nil {
+		e.recordBlocked(meta, outboundName, err)
+		return nil, err
+	}
+
+	var firstErr error
+	for _, a := range addrs {
+		if !a.IsValid() {
+			continue
+		}
+		a = a.Unmap()
+		if st.guard != nil {
+			if checkErr := st.guard.CheckAddrPort(netip.AddrPortFrom(a, port)); checkErr != nil {
+				if firstErr == nil {
+					firstErr = checkErr
+				}
+				continue
+			}
+		}
+		return &net.UDPAddr{IP: a.AsSlice(), Port: int(port)}, nil
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("%w: no permitted addresses for %q", ssrf.ErrBlocked, host)
+	}
+	e.recordBlocked(meta, outboundName, firstErr)
+	return nil, firstErr
+}
+
 // DialTargetPacket implements tun.TargetPacketBackend, routing UDP flows through
 // matching PacketDialer/pool/chain/graph outbounds and refusing raw UDP on HTTP-only proxies.
 func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, addr string) (net.PacketConn, error) {
@@ -1204,7 +1309,10 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	if err != nil {
 		return nil, fmt.Errorf("trectacore: invalid udp address %q: %w", addr, err)
 	}
-	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return nil, fmt.Errorf("trectacore: invalid udp port %q in %q", portStr, addr)
+	}
 	start := time.Now()
 	in := e.buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
 
@@ -1527,6 +1635,12 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	host := req.URL.Hostname()
+	if rawPort := req.URL.Port(); rawPort != "" {
+		p, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || p == 0 {
+			return nil, fmt.Errorf("trectacore: invalid port %q in URL %q", rawPort, req.URL.String())
+		}
+	}
 	port := resolvePort(req.URL.Scheme, req.URL.Port())
 	in := rt.engine.buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
 
@@ -1603,7 +1717,10 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	if err != nil {
 		return nil, "", fmt.Errorf("trectacore: invalid address %q: %w", addr, err)
 	}
-	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return nil, "", fmt.Errorf("trectacore: invalid port %q in %q", portStr, addr)
+	}
 
 	in := e.buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
 	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
@@ -1757,13 +1874,26 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 	defer e.wg.Done()
 
 	start := time.Now()
-	target := r.Host
-	if !strings.Contains(target, ":") {
-		target = net.JoinHostPort(target, "443")
+	target := strings.TrimSpace(r.Host)
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		bare := strings.Trim(target, "[]")
+		if ip, parseErr := netip.ParseAddr(bare); parseErr == nil {
+			target = net.JoinHostPort(ip.String(), "443")
+		} else if !strings.Contains(target, ":") {
+			target = net.JoinHostPort(target, "443")
+		}
 	}
 
-	host, portStr, _ := net.SplitHostPort(target)
-	portNum, _ := strconv.ParseUint(portStr, 10, 16)
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("trectacore: invalid CONNECT target %q: %v", r.Host, err), http.StatusBadRequest)
+		return
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		http.Error(w, fmt.Sprintf("trectacore: invalid CONNECT port %q", portStr), http.StatusBadRequest)
+		return
+	}
 
 	in := e.buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
 	st, outboundName, dialer, err := e.resolveOutbound(r.Context(), in)
@@ -1814,19 +1944,11 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 			ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
 			return dialWithOptionalPool(ctx, dialer, network, addr, subj, host)
 		}
-		mitmTransport := &http.Transport{
-			DialContext:         dialUpstream,
-			IdleConnTimeout:     st.cfg.IdleTimeout,
-			TLSHandshakeTimeout: 10 * time.Second,
-			ForceAttemptHTTP2:   false,
-		}
-		defer mitmTransport.CloseIdleConnections()
-		mitmRT := wrapRoundTripper(st, mitmTransport)
+		mitmRT := &mitmPolicyRoundTripper{rt: e.RoundTripper(WithClientSubject(subj))}
 		tunnelCtx, cancelTunnel := context.WithCancel(r.Context())
 		defer cancelTunnel()
 		unregister := e.tunnels.Register(subj.ID, host, func(string) {
 			cancelTunnel()
-			mitmTransport.CloseIdleConnections()
 		})
 		defer unregister()
 
@@ -2248,6 +2370,7 @@ func buildRuntimeState(
 	reg *transport.Registry,
 	extVCRStore vcr.Store,
 	extCA *mitm.CA,
+	extMITMCfg *mitm.Config,
 	extGeo geo.Matcher,
 	onCapture func(mitm.Exchange),
 	controlFor func(*ssrf.Guard) func(string, string, syscall.RawConn) error,
@@ -2530,6 +2653,9 @@ func buildRuntimeState(
 	var mitmInt *mitm.Interceptor
 	if cfg.MITM.Enabled {
 		ca := extCA
+		if ca == nil && extMITMCfg != nil && extMITMCfg.CA != nil {
+			ca = extMITMCfg.CA
+		}
 		if ca == nil && cfg.MITM.CertPath != "" && cfg.MITM.KeyPath != "" {
 			loaded, err := mitm.LoadCA(cfg.MITM.CertPath, cfg.MITM.KeyPath)
 			if err != nil {
@@ -2544,13 +2670,50 @@ func buildRuntimeState(
 			}
 			ca = generated
 		}
-		mitmInt = mitm.NewInterceptor(mitm.Config{
+		mitmCfg := mitm.Config{
 			CA:              ca,
 			BypassDomains:   cfg.MITM.BypassDomains,
 			BypassSuffixes:  cfg.MITM.BypassSuffixes,
 			MaxCaptureBytes: cfg.MITM.MaxCaptureBytes,
 			OnExchange:      onCapture,
-		})
+		}
+		if extMITMCfg != nil {
+			if len(mitmCfg.BypassDomains) == 0 && len(extMITMCfg.BypassDomains) > 0 {
+				mitmCfg.BypassDomains = extMITMCfg.BypassDomains
+			}
+			if len(mitmCfg.BypassSuffixes) == 0 && len(extMITMCfg.BypassSuffixes) > 0 {
+				mitmCfg.BypassSuffixes = extMITMCfg.BypassSuffixes
+			}
+			if mitmCfg.MaxCaptureBytes == 0 && extMITMCfg.MaxCaptureBytes > 0 {
+				mitmCfg.MaxCaptureBytes = extMITMCfg.MaxCaptureBytes
+			}
+			if extMITMCfg.IdleTimeout > 0 {
+				mitmCfg.IdleTimeout = extMITMCfg.IdleTimeout
+			}
+			if extMITMCfg.EnableHTTP2 {
+				mitmCfg.EnableHTTP2 = true
+			}
+			if extMITMCfg.WrapRequestBody != nil {
+				mitmCfg.WrapRequestBody = extMITMCfg.WrapRequestBody
+			}
+			if extMITMCfg.WrapResponseBody != nil {
+				mitmCfg.WrapResponseBody = extMITMCfg.WrapResponseBody
+			}
+			if extMITMCfg.CheckRequest != nil {
+				mitmCfg.CheckRequest = extMITMCfg.CheckRequest
+			}
+			if extMITMCfg.OnExchange != nil {
+				extOnExchange := extMITMCfg.OnExchange
+				baseOnCapture := onCapture
+				mitmCfg.OnExchange = func(ex mitm.Exchange) {
+					if baseOnCapture != nil {
+						baseOnCapture(ex)
+					}
+					extOnExchange(ex)
+				}
+			}
+		}
+		mitmInt = mitm.NewInterceptor(mitmCfg)
 	}
 
 	r := router.NewWithGeo(subjPolicies, rules, cfg.DefaultOutbound, geoMatcher)
@@ -3088,6 +3251,30 @@ func wrapRoundTripper(st *runtimeState, base http.RoundTripper) http.RoundTrippe
 	}
 	return rt
 }
+
+type mitmPolicyRoundTripper struct {
+	rt http.RoundTripper
+}
+
+func (m *mitmPolicyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := m.rt.RoundTrip(req)
+	if err != nil {
+		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) || errors.Is(err, ErrOutboundBlocked) {
+			return nil, &httpStatusError{status: http.StatusForbidden, err: err}
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
+type httpStatusError struct {
+	status int
+	err    error
+}
+
+func (e *httpStatusError) Error() string   { return e.err.Error() }
+func (e *httpStatusError) Unwrap() error   { return e.err }
+func (e *httpStatusError) HTTPStatus() int { return e.status }
 
 
 func expandPoolMembers(ob OutboundConfig, allOutbounds []OutboundConfig) ([]string, error) {

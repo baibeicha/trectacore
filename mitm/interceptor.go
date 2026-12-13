@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -54,6 +55,10 @@ type Config struct {
 	// WrapResponseBody optionally wraps an incoming response body stream for
 	// streaming inspection or transformation without full-body RAM buffering.
 	WrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
+
+	// CheckRequest optionally validates each decrypted inner HTTP request
+	// (including Host/Port, SSRF, policy, and routing) before forwarding upstream.
+	CheckRequest func(ctx context.Context, req *http.Request) error
 }
 
 // Interceptor handles HTTP CONNECT tunnels, performing TLS MITM decryption
@@ -68,6 +73,7 @@ type Interceptor struct {
 	onExchange       func(Exchange)
 	wrapRequestBody  func(req *http.Request, body io.ReadCloser) (io.ReadCloser, error)
 	wrapResponseBody func(req *http.Request, resp *http.Response, body io.ReadCloser) (io.ReadCloser, error)
+	checkRequest     func(ctx context.Context, req *http.Request) error
 	seq              atomic.Uint64
 }
 
@@ -109,6 +115,7 @@ func NewInterceptor(cfg Config) *Interceptor {
 		onExchange:       cfg.OnExchange,
 		wrapRequestBody:  cfg.WrapRequestBody,
 		wrapResponseBody: cfg.WrapResponseBody,
+		checkRequest:     cfg.CheckRequest,
 	}
 }
 
@@ -321,6 +328,13 @@ func (i *Interceptor) serveHTTPSStream(
 		outReq.URL.Scheme = "https"
 		outReq.URL.Host = reqHost
 
+		if i.checkRequest != nil {
+			if err := i.checkRequest(outReq.Context(), outReq); err != nil {
+				i.writeHTTP1Status(tlsConn, http.StatusForbidden, "mitm request blocked: "+err.Error())
+				return
+			}
+		}
+
 		var reqCap *captureReadCloser
 		if req.Body != nil {
 			reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
@@ -470,6 +484,13 @@ func (i *Interceptor) serveHTTP2Stream(
 			outReq.URL.Scheme = "https"
 			outReq.URL.Host = reqHost
 
+			if i.checkRequest != nil {
+				if err := i.checkRequest(outReq.Context(), outReq); err != nil {
+					http.Error(w, "mitm request blocked: "+err.Error(), http.StatusForbidden)
+					return
+				}
+			}
+
 			var reqCap *captureReadCloser
 			if req.Body != nil {
 				reqCap = newCaptureReadCloser(req.Body, i.maxCaptureBytes)
@@ -488,7 +509,12 @@ func (i *Interceptor) serveHTTP2Stream(
 				_ = outReq.Body.Close()
 			}
 			if err != nil {
-				http.Error(w, "mitm upstream error: "+err.Error(), http.StatusBadGateway)
+				status := http.StatusBadGateway
+				var statusErr interface{ HTTPStatus() int }
+				if errors.As(err, &statusErr) {
+					status = statusErr.HTTPStatus()
+				}
+				http.Error(w, "mitm upstream error: "+err.Error(), status)
 				return
 			}
 			defer resp.Body.Close()
@@ -577,12 +603,21 @@ func (i *Interceptor) applyResponseBodyHook(outReq *http.Request, resp *http.Res
 }
 
 func (i *Interceptor) writeHTTP1Error(conn net.Conn, err error) {
+	status := http.StatusBadGateway
+	var statusErr interface{ HTTPStatus() int }
+	if errors.As(err, &statusErr) {
+		status = statusErr.HTTPStatus()
+	}
+	i.writeHTTP1Status(conn, status, "mitm upstream error: "+err.Error())
+}
+
+func (i *Interceptor) writeHTTP1Status(conn net.Conn, status int, msg string) {
 	errResp := &http.Response{
-		StatusCode: http.StatusBadGateway,
+		StatusCode: status,
 		ProtoMajor: 1,
 		ProtoMinor: 1,
 		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader("mitm upstream error: " + err.Error())),
+		Body:       io.NopCloser(strings.NewReader(msg)),
 		Close:      true,
 	}
 	_ = errResp.Write(conn)

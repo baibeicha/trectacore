@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -84,9 +85,11 @@ func (m *Mixed) serveSOCKS5(ctx context.Context, pc *PeekConn) error {
 		})
 		defer unregister()
 
+		_ = pc.SetReadDeadline(time.Time{})
 		return relayConn(tunnelCtx, pc, targetConn)
 
 	case socks5CmdUDPAssociate:
+		_ = pc.SetReadDeadline(time.Time{})
 		return m.serveSOCKS5UDP(ctx, pc, subj, ip, port)
 
 	default:
@@ -288,6 +291,13 @@ func writeSOCKS5Reply(w io.Writer, rep byte, bindAddr net.Addr) error {
 	return err
 }
 
+var socks5UDPBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxUDPPacketSize)
+		return &b
+	},
+}
+
 func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.Subject, expectedIP net.IP, _ uint16) error {
 	bindHost := "0.0.0.0"
 	if tcpAddr, ok := pc.LocalAddr().(*net.TCPAddr); ok && tcpAddr != nil && tcpAddr.IP != nil {
@@ -349,11 +359,15 @@ func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.
 		}
 	}()
 
+	targetResolver, hasTargetResolver := m.Backend.(PacketTargetResolver)
+
 	// Client -> Target
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		buf := make([]byte, maxUDPPacketSize)
+		bufPtr := socks5UDPBufPool.Get().(*[]byte)
+		defer socks5UDPBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for {
 			n, raddr, err := udpConn.ReadFrom(buf)
 			if err != nil {
@@ -364,9 +378,28 @@ func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.
 					continue
 				}
 			}
-			dstAddr, payload, ok := parseSOCKS5UDPPacket(buf[:n])
+			host, ip, port, payload, ok := parseSOCKS5UDPPacket(buf[:n])
 			if !ok {
 				continue
+			}
+
+			var dstAddr *net.UDPAddr
+			if hasTargetResolver {
+				targetHost := host
+				if targetHost == "" && ip != nil {
+					targetHost = ip.String()
+				}
+				dstAddr, err = targetResolver.ResolvePacketTarget(udpCtx, subj, targetHost, port)
+				if err != nil || dstAddr == nil {
+					continue
+				}
+			} else if ip != nil {
+				dstAddr = &net.UDPAddr{IP: ip, Port: int(port)}
+			} else {
+				dstAddr, err = net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				if err != nil {
+					continue
+				}
 			}
 
 			clientMu.Lock()
@@ -381,7 +414,9 @@ func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		buf := make([]byte, maxUDPPacketSize)
+		bufPtr := socks5UDPBufPool.Get().(*[]byte)
+		defer socks5UDPBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for {
 			n, srcAddr, err := outPkt.ReadFrom(buf)
 			if err != nil {
@@ -403,13 +438,13 @@ func (m *Mixed) serveSOCKS5UDP(ctx context.Context, pc *PeekConn, subj pipeline.
 	return nil
 }
 
-func parseSOCKS5UDPPacket(b []byte) (net.Addr, []byte, bool) {
+func parseSOCKS5UDPPacket(b []byte) (string, net.IP, uint16, []byte, bool) {
 	if len(b) < 4 {
-		return nil, nil, false
+		return "", nil, 0, nil, false
 	}
 	// RSV (2 bytes) + FRAG (1 byte): drop fragmented packets (FRAG != 0).
 	if b[0] != 0x00 || b[1] != 0x00 || b[2] != 0x00 {
-		return nil, nil, false
+		return "", nil, 0, nil, false
 	}
 
 	atyp := b[3]
@@ -420,43 +455,39 @@ func parseSOCKS5UDPPacket(b []byte) (net.Addr, []byte, bool) {
 	switch atyp {
 	case socks5AtypIPv4:
 		if len(b) < pos+4+2 {
-			return nil, nil, false
+			return "", nil, 0, nil, false
 		}
 		ip = net.IP(append([]byte(nil), b[pos:pos+4]...))
 		pos += 4
 	case socks5AtypIPv6:
 		if len(b) < pos+16+2 {
-			return nil, nil, false
+			return "", nil, 0, nil, false
 		}
 		ip = net.IP(append([]byte(nil), b[pos:pos+16]...))
 		pos += 16
 	case socks5AtypDomain:
 		if len(b) < pos+1 {
-			return nil, nil, false
+			return "", nil, 0, nil, false
 		}
 		dlen := int(b[pos])
 		pos++
-		if len(b) < pos+dlen+2 {
-			return nil, nil, false
+		if dlen == 0 || len(b) < pos+dlen+2 {
+			return "", nil, 0, nil, false
 		}
 		host = string(b[pos : pos+dlen])
 		pos += dlen
 	default:
-		return nil, nil, false
+		return "", nil, 0, nil, false
 	}
 
-	port := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	port := binary.BigEndian.Uint16(b[pos : pos+2])
 	pos += 2
+	if port == 0 {
+		return "", nil, 0, nil, false
+	}
 	payload := b[pos:]
 
-	if ip != nil {
-		return &net.UDPAddr{IP: ip, Port: port}, payload, true
-	}
-	resolved, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
-	if err != nil {
-		return nil, nil, false
-	}
-	return resolved, payload, true
+	return host, ip, port, payload, true
 }
 
 func buildSOCKS5UDPPacket(src net.Addr, payload []byte) []byte {

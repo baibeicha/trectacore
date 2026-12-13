@@ -202,6 +202,9 @@ func NewSplitResolver(cfg Config) (*SplitResolver, error) {
 		httpClient = &http.Client{
 			Transport: tr,
 			Timeout:   queryTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 

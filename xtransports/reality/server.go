@@ -39,9 +39,36 @@ import (
 
 const (
 	defaultHandshakeTimeout = 10 * time.Second
+	defaultUDPIdleTimeout   = 2 * time.Minute
 	maxClientHelloRecordLen = 32 * 1024
 	maxUDPPacketSize        = 65535
+	realityCertTemplateTTL  = 1 * time.Hour
+	maxCachedCertTemplates  = 256
 )
+
+var dummyX25519Pub = func() *ecdh.PublicKey {
+	var base [32]byte
+	base[0] = 9
+	pub, err := ecdh.X25519().NewPublicKey(base[:])
+	if err != nil {
+		panic(err)
+	}
+	return pub
+}()
+
+type cachedCertTemplate struct {
+	ecPriv    *ecdsa.PrivateKey
+	derCert   []byte
+	rawSPKI   []byte
+	expiresAt time.Time
+}
+
+var realityCertCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedCertTemplate
+}{
+	entries: make(map[string]cachedCertTemplate),
+}
 
 var _ inbound.ListenerServer = (*Server)(nil)
 
@@ -442,25 +469,33 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 func (s *Server) authenticateClientHello(hsMsg []byte) ([]byte, string, bool) {
 	ch := utls.UnmarshalClientHello(hsMsg)
 	if ch == nil {
+		_, _ = s.privKey.ECDH(dummyX25519Pub)
+		return nil, "", false
+	}
+
+	// Perform ECDH before checking ServerName / SessionId to eliminate
+	// early-return timing oracles on SNI matching.
+	clientX25519 := extractClientX25519KeyShare(ch.KeyShares)
+	var clientPub *ecdh.PublicKey
+	validKeyShare := false
+	if clientX25519 != nil {
+		if pub, err := ecdh.X25519().NewPublicKey(clientX25519); err == nil {
+			clientPub = pub
+			validKeyShare = true
+		}
+	}
+	if !validKeyShare {
+		clientPub = dummyX25519Pub
+	}
+
+	sharedSecret, err := s.privKey.ECDH(clientPub)
+	if err != nil || !validKeyShare {
 		return nil, "", false
 	}
 	if !s.matchServerName(ch.ServerName) {
 		return nil, "", false
 	}
 	if len(ch.SessionId) != 32 || len(ch.Random) < 32 {
-		return nil, "", false
-	}
-
-	clientX25519 := extractClientX25519KeyShare(ch.KeyShares)
-	if clientX25519 == nil {
-		return nil, "", false
-	}
-	clientPub, err := ecdh.X25519().NewPublicKey(clientX25519)
-	if err != nil {
-		return nil, "", false
-	}
-	sharedSecret, err := s.privKey.ECDH(clientPub)
-	if err != nil {
 		return nil, "", false
 	}
 	authKey, err := DeriveAuthKey(sharedSecret, ch.Random[:20])
@@ -545,17 +580,24 @@ func extractClientX25519KeyShare(shares []utls.KeyShare) []byte {
 	return nil
 }
 
-func buildREALITYCert(authKey []byte, serverName string) (tls.Certificate, error) {
+func getOrCreateREALITYCertTemplate(serverName string) (cachedCertTemplate, error) {
+	now := time.Now()
+	realityCertCache.mu.Lock()
+	if entry, ok := realityCertCache.entries[serverName]; ok && now.Before(entry.expiresAt) {
+		realityCertCache.mu.Unlock()
+		return entry, nil
+	}
+	realityCertCache.mu.Unlock()
+
 	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, err
+		return cachedCertTemplate{}, err
 	}
 
 	var dnsNames []string
 	if serverName != "" {
 		dnsNames = []string{serverName}
 	}
-	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: serverName},
@@ -568,15 +610,41 @@ func buildREALITYCert(authKey []byte, serverName string) (tls.Certificate, error
 
 	derCert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecPriv.PublicKey, ecPriv)
 	if err != nil {
-		return tls.Certificate{}, err
+		return cachedCertTemplate{}, err
 	}
 	parsedCert, err := x509.ParseCertificate(derCert)
+	if err != nil {
+		return cachedCertTemplate{}, err
+	}
+
+	entry := cachedCertTemplate{
+		ecPriv:    ecPriv,
+		derCert:   derCert,
+		rawSPKI:   parsedCert.RawSubjectPublicKeyInfo,
+		expiresAt: now.Add(realityCertTemplateTTL),
+	}
+
+	realityCertCache.mu.Lock()
+	if len(realityCertCache.entries) >= maxCachedCertTemplates {
+		for k, v := range realityCertCache.entries {
+			if now.After(v.expiresAt) || len(realityCertCache.entries) >= maxCachedCertTemplates {
+				delete(realityCertCache.entries, k)
+			}
+		}
+	}
+	realityCertCache.entries[serverName] = entry
+	realityCertCache.mu.Unlock()
+	return entry, nil
+}
+
+func buildREALITYCert(authKey []byte, serverName string) (tls.Certificate, error) {
+	tmpl, err := getOrCreateREALITYCertTemplate(serverName)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
 
 	mac := hmac.New(sha512.New, authKey)
-	mac.Write(parsedCert.RawSubjectPublicKeyInfo)
+	mac.Write(tmpl.rawSPKI)
 	hmacSig := mac.Sum(nil)
 
 	var signedCert struct {
@@ -584,7 +652,7 @@ func buildREALITYCert(authKey []byte, serverName string) (tls.Certificate, error
 		SignatureAlgorithm pkix.AlgorithmIdentifier
 		SignatureValue     asn1.BitString
 	}
-	if _, err := asn1.Unmarshal(derCert, &signedCert); err != nil {
+	if _, err := asn1.Unmarshal(tmpl.derCert, &signedCert); err != nil {
 		return tls.Certificate{}, err
 	}
 	signedCert.SignatureValue = asn1.BitString{
@@ -598,7 +666,7 @@ func buildREALITYCert(authKey []byte, serverName string) (tls.Certificate, error
 
 	return tls.Certificate{
 		Certificate: [][]byte{patchedDER},
-		PrivateKey:  ecPriv,
+		PrivateKey:  tmpl.ecPriv,
 	}, nil
 }
 
@@ -626,7 +694,9 @@ func (s *Server) spliceToDest(ctx context.Context, rawConn net.Conn, rawHello []
 }
 
 func (s *Server) handleVLESSStream(ctx context.Context, tlsSrv *tls.Conn) {
+	_ = tlsSrv.SetReadDeadline(time.Now().Add(defaultHandshakeTimeout))
 	req, err := readVLESSRequest(tlsSrv)
+	_ = tlsSrv.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
@@ -867,6 +937,7 @@ func relayVLESSUDP(ctx context.Context, tlsSrv *tls.Conn, pc net.PacketConn, tar
 		var lenBuf [2]byte
 		buf := make([]byte, maxUDPPacketSize)
 		for {
+			_ = tlsSrv.SetReadDeadline(time.Now().Add(defaultUDPIdleTimeout))
 			if _, err := io.ReadFull(tlsSrv, lenBuf[:]); err != nil {
 				return
 			}
@@ -891,6 +962,7 @@ func relayVLESSUDP(ctx context.Context, tlsSrv *tls.Conn, pc net.PacketConn, tar
 		}()
 		frame := make([]byte, 2+maxUDPPacketSize)
 		for {
+			_ = pc.SetReadDeadline(time.Now().Add(defaultUDPIdleTimeout))
 			n, _, err := pc.ReadFrom(frame[2:])
 			if err != nil {
 				return
