@@ -141,6 +141,7 @@ type Mixed struct {
 	H2CHandler           http.Handler
 	RequireAuth          bool
 	Auth                 *Authenticator
+	authPtr              atomic.Pointer[Authenticator]
 	TrustProxyHdrs       bool
 	AllowLegacyProtocols bool
 	TLSConfig            *tls.Config
@@ -201,6 +202,56 @@ func NewMixedFromSpec(spec Spec) (*Mixed, error) {
 		TLSConfig:            tlsCfg,
 		Tunnels:              tunnels,
 	}, nil
+}
+
+func (m *Mixed) authenticator() *Authenticator {
+	if m == nil {
+		return nil
+	}
+	if a := m.authPtr.Load(); a != nil {
+		return a
+	}
+	return m.Auth
+}
+
+// UpdateUsers atomically replaces the active user and token credentials on m.
+func (m *Mixed) UpdateUsers(cfg UserUpdateConfig) error {
+	if m == nil {
+		return nil
+	}
+	users := userSpecsFromUpdateConfig(cfg)
+	if a := m.authenticator(); a != nil {
+		a.Update(users, cfg.Tokens)
+		return nil
+	}
+	a, err := NewAuthenticator(&AuthSpec{
+		Required: len(users) > 0 || len(cfg.Tokens) > 0,
+		Users:    users,
+		Tokens:   cfg.Tokens,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	m.authPtr.Store(a)
+	return nil
+}
+
+func userSpecsFromUpdateConfig(cfg UserUpdateConfig) []UserSpec {
+	if len(cfg.Users) == 0 {
+		return nil
+	}
+	out := make([]UserSpec, len(cfg.Users))
+	for i, u := range cfg.Users {
+		out[i] = UserSpec{
+			ID:       u.ID,
+			Username: u.Username,
+			Password: u.Password,
+			Token:    u.Token,
+			UUID:     u.UUID,
+			Flow:     u.Flow,
+		}
+	}
+	return out
 }
 
 func (m *Mixed) tunnelRegistry() *TunnelRegistry {
@@ -411,7 +462,8 @@ func (m *Mixed) ServeConn(ctx context.Context, conn net.Conn) error {
 			_ = writeSOCKS4Reply(pc, socks4RepRejected, nil)
 			return errors.New("inbound: legacy protocol SOCKS4 disabled")
 		}
-		if m.RequireAuth || (m.Auth != nil && m.Auth.Required()) {
+		auth := m.authenticator()
+		if m.RequireAuth || (auth != nil && auth.Required()) {
 			_ = writeSOCKS4Reply(pc, socks4RepRejected, nil)
 			return errors.New("socks4: authentication required")
 		}
@@ -519,8 +571,9 @@ func (m *Mixed) serveHTTP(ctx context.Context, pc *PeekConn, isH2C bool) error {
 
 func (m *Mixed) httpHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if m.Auth != nil || m.RequireAuth {
-			subj, ok, err := m.Auth.authenticateHTTP(r, m.RequireAuth)
+		auth := m.authenticator()
+		if auth != nil || m.RequireAuth {
+			subj, ok, err := auth.authenticateHTTP(r, m.RequireAuth)
 			if !ok || err != nil {
 				w.Header().Set("Proxy-Authenticate", `Basic realm="trecta", Bearer realm="trecta"`)
 				http.Error(w, http.StatusText(http.StatusProxyAuthRequired), http.StatusProxyAuthRequired)

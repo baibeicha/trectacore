@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -78,11 +77,15 @@ type serverUserEntry struct {
 	tags   map[string]string
 }
 
+type trojanUserTable struct {
+	byKey map[[56]byte]serverUserEntry
+}
+
 // Server is an inbound Trojan proxy server implementing inbound.ListenerServer.
 type Server struct {
 	backend   inbound.Backend
 	guard     *ssrf.Guard
-	users     []serverUserEntry
+	users     atomic.Pointer[trojanUserTable]
 	tlsCfg    *tls.Config
 	transport string
 	wsPath    string
@@ -139,15 +142,50 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fbCopy = &cp
 	}
 
-	return &Server{
+	srv := &Server{
 		backend:   cfg.Backend,
 		guard:     cfg.Guard,
-		users:     users,
 		tlsCfg:    tlsCfg,
 		transport: tr,
 		wsPath:    wsPath,
 		fallback:  fbCopy,
-	}, nil
+	}
+	srv.users.Store(newTrojanUserTable(users))
+	return srv, nil
+}
+
+func newTrojanUserTable(users []serverUserEntry) *trojanUserTable {
+	byKey := make(map[[56]byte]serverUserEntry, len(users))
+	for _, u := range users {
+		if _, exists := byKey[u.keyHex]; !exists {
+			byKey[u.keyHex] = u
+		}
+	}
+	return &trojanUserTable{byKey: byKey}
+}
+
+// UpdateUsers atomically replaces the active Trojan user table on s.
+func (s *Server) UpdateUsers(cfg inbound.UserUpdateConfig) error {
+	if s == nil {
+		return nil
+	}
+	if len(cfg.Users) == 0 && cfg.Password == "" {
+		s.users.Store(&trojanUserTable{byKey: make(map[[56]byte]serverUserEntry)})
+		return nil
+	}
+	raw := make([]ServerUser, 0, len(cfg.Users))
+	for _, u := range cfg.Users {
+		raw = append(raw, ServerUser{
+			ID:       u.ID,
+			Password: u.Password,
+		})
+	}
+	entries, err := buildServerUsers(raw, cfg.Password)
+	if err != nil {
+		return err
+	}
+	s.users.Store(newTrojanUserTable(entries))
+	return nil
 }
 
 // NewServerFromSpec constructs an inbound Trojan Server from an inbound.Spec.
@@ -488,16 +526,12 @@ func (s *Server) authenticate(candidate []byte) (serverUserEntry, bool) {
 		}
 	}
 
-	matchedIdx := -1
-	for i := range s.users {
-		if subtle.ConstantTimeCompare(lower[:], s.users[i].keyHex[:]) == 1 {
-			matchedIdx = i
-		}
-	}
-	if matchedIdx < 0 {
+	tbl := s.users.Load()
+	if tbl == nil {
 		return serverUserEntry{}, false
 	}
-	return s.users[matchedIdx], true
+	entry, ok := tbl.byKey[lower]
+	return entry, ok
 }
 
 func (s *Server) handleFallback(ctx context.Context, client net.Conn, replay []byte) {

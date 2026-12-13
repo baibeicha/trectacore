@@ -8,9 +8,15 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/baibeicha/trectacore/pipeline"
 )
+
+type authCreds struct {
+	users  []UserSpec
+	tokens []string
+}
 
 // Authenticator validates inbound HTTP Proxy-Authorization (Basic/Bearer) and
 // SOCKS5 RFC 1929 username/password credentials against configured policies.
@@ -18,14 +24,14 @@ type Authenticator struct {
 	required       bool
 	allowAnonymous bool
 	mode           string
-	users          []UserSpec
-	tokens         []string
+	creds          atomic.Pointer[authCreds]
 }
 
 // NewAuthenticator compiles an Authenticator from an optional AuthSpec and UserSpec list.
 func NewAuthenticator(auth *AuthSpec, users []UserSpec) (*Authenticator, error) {
 	a := &Authenticator{}
 	var combinedUsers []UserSpec
+	var tokens []string
 
 	if auth != nil {
 		a.mode = strings.ToLower(strings.TrimSpace(auth.Mode))
@@ -36,7 +42,7 @@ func NewAuthenticator(auth *AuthSpec, users []UserSpec) (*Authenticator, error) 
 		}
 		for _, tok := range auth.Tokens {
 			if tok != "" {
-				a.tokens = append(a.tokens, tok)
+				tokens = append(tokens, tok)
 			}
 		}
 	} else if len(users) > 0 {
@@ -46,8 +52,39 @@ func NewAuthenticator(auth *AuthSpec, users []UserSpec) (*Authenticator, error) 
 	for _, u := range users {
 		combinedUsers = append(combinedUsers, cloneUserSpec(u))
 	}
-	a.users = combinedUsers
+	a.creds.Store(&authCreds{
+		users:  combinedUsers,
+		tokens: tokens,
+	})
 	return a, nil
+}
+
+// Update atomically replaces the active users and tokens on a.
+func (a *Authenticator) Update(users []UserSpec, tokens []string) {
+	if a == nil {
+		return
+	}
+	clonedUsers := make([]UserSpec, 0, len(users))
+	for _, u := range users {
+		clonedUsers = append(clonedUsers, cloneUserSpec(u))
+	}
+	clonedTokens := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok != "" {
+			clonedTokens = append(clonedTokens, tok)
+		}
+	}
+	a.creds.Store(&authCreds{
+		users:  clonedUsers,
+		tokens: clonedTokens,
+	})
+}
+
+func (a *Authenticator) loadCreds() *authCreds {
+	if a == nil {
+		return nil
+	}
+	return a.creds.Load()
 }
 
 // Required reports whether clients must supply valid credentials.
@@ -56,7 +93,8 @@ func (a *Authenticator) Required() bool {
 }
 
 func (a *Authenticator) hasCredentials() bool {
-	return a != nil && (len(a.users) > 0 || len(a.tokens) > 0)
+	creds := a.loadCreds()
+	return creds != nil && (len(creds.users) > 0 || len(creds.tokens) > 0)
 }
 
 func (a *Authenticator) allowsMethod(method string) bool {
@@ -115,12 +153,14 @@ func (a *Authenticator) authenticateHTTP(r *http.Request, forceRequired bool) (p
 		if !ok {
 			return pipeline.Subject{}, false, errors.New("inbound: malformed basic proxy credentials")
 		}
-		if !a.hasCredentials() && !required {
+		creds := a.loadCreds()
+		hasCreds := creds != nil && (len(creds.users) > 0 || len(creds.tokens) > 0)
+		if !hasCreds && !required {
 			subj := pipeline.ParseUsernameRouting(username)
 			subj.AuthMethod = "basic"
 			return subj, true, nil
 		}
-		matched := a.matchUserPassword(username, password)
+		matched := matchUserPassword(creds, username, password)
 		if matched != nil {
 			return subjectFromUser(*matched, username, "basic", true), true, nil
 		}
@@ -134,13 +174,15 @@ func (a *Authenticator) authenticateHTTP(r *http.Request, forceRequired bool) (p
 		if token == "" {
 			return pipeline.Subject{}, false, errors.New("inbound: empty bearer token")
 		}
-		if !a.hasCredentials() && !required {
+		creds := a.loadCreds()
+		hasCreds := creds != nil && (len(creds.users) > 0 || len(creds.tokens) > 0)
+		if !hasCreds && !required {
 			return pipeline.Subject{
 				ID:         "bearer",
 				AuthMethod: "bearer",
 			}, true, nil
 		}
-		if matched := a.matchUserToken(token); matched != nil {
+		if matched := matchUserToken(creds, token); matched != nil {
 			id := matched.ID
 			if id == "" {
 				id = matched.Username
@@ -154,7 +196,7 @@ func (a *Authenticator) authenticateHTTP(r *http.Request, forceRequired bool) (p
 				Tags:       maps.Clone(matched.Tags),
 			}, true, nil
 		}
-		if a.matchFlatToken(token) {
+		if matchFlatToken(creds, token) {
 			return pipeline.Subject{
 				ID:         "bearer",
 				AuthMethod: "bearer",
@@ -174,26 +216,28 @@ func (a *Authenticator) AuthenticateSOCKS5(username, password string) (pipeline.
 
 func (a *Authenticator) authenticateSOCKS5(username, password string, forceRequired bool) (pipeline.Subject, bool) {
 	required := forceRequired || a.Required()
-	if !a.hasCredentials() && !required {
+	creds := a.loadCreds()
+	hasCreds := creds != nil && (len(creds.users) > 0 || len(creds.tokens) > 0)
+	if !hasCreds && !required {
 		return pipeline.ParseUsernameRouting(username), true
 	}
 	if !a.allowsMethod("socks5") {
 		return pipeline.Subject{}, false
 	}
-	matched := a.matchUserPassword(username, password)
+	matched := matchUserPassword(creds, username, password)
 	if matched == nil {
 		return pipeline.Subject{}, false
 	}
 	return subjectFromUser(*matched, username, "socks5-userpass", false), true
 }
 
-func (a *Authenticator) matchUserPassword(username, password string) *UserSpec {
-	if a == nil {
+func matchUserPassword(creds *authCreds, username, password string) *UserSpec {
+	if creds == nil {
 		return nil
 	}
 	var matched *UserSpec
-	for i := range a.users {
-		u := &a.users[i]
+	for i := range creds.users {
+		u := &creds.users[i]
 		if u.Password == "" {
 			continue
 		}
@@ -213,13 +257,13 @@ func (a *Authenticator) matchUserPassword(username, password string) *UserSpec {
 	return matched
 }
 
-func (a *Authenticator) matchUserToken(token string) *UserSpec {
-	if a == nil {
+func matchUserToken(creds *authCreds, token string) *UserSpec {
+	if creds == nil {
 		return nil
 	}
 	var matched *UserSpec
-	for i := range a.users {
-		u := &a.users[i]
+	for i := range creds.users {
+		u := &creds.users[i]
 		if u.Token == "" {
 			continue
 		}
@@ -230,12 +274,12 @@ func (a *Authenticator) matchUserToken(token string) *UserSpec {
 	return matched
 }
 
-func (a *Authenticator) matchFlatToken(token string) bool {
-	if a == nil {
+func matchFlatToken(creds *authCreds, token string) bool {
+	if creds == nil {
 		return false
 	}
 	matched := false
-	for _, t := range a.tokens {
+	for _, t := range creds.tokens {
 		if t == "" {
 			continue
 		}

@@ -128,7 +128,8 @@ func (m *Mixed) negotiateSOCKS5Auth(pc *PeekConn) (pipeline.Subject, error) {
 		}
 	}
 
-	requireAuth := m.RequireAuth || (m.Auth != nil && m.Auth.Required())
+	auth := m.authenticator()
+	requireAuth := m.RequireAuth || (auth != nil && auth.Required())
 
 	chosen := byte(socks5AuthNoAccept)
 	switch {
@@ -177,8 +178,9 @@ func (m *Mixed) readSOCKS5UserPass(pc *PeekConn) (pipeline.Subject, error) {
 
 	username := string(uname)
 	password := string(passwd)
-	if m.Auth != nil && (m.Auth.hasCredentials() || m.Auth.Required() || m.RequireAuth) {
-		subj, ok := m.Auth.authenticateSOCKS5(username, password, m.RequireAuth)
+	auth := m.authenticator()
+	if auth != nil && (auth.hasCredentials() || auth.Required() || m.RequireAuth) {
+		subj, ok := auth.authenticateSOCKS5(username, password, m.RequireAuth)
 		if !ok {
 			_, _ = pc.Write([]byte{socks5UserPassVersion, socks5AuthFailure})
 			return pipeline.Subject{}, errors.New("socks5: authentication failed")

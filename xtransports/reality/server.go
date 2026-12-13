@@ -125,6 +125,10 @@ type targetPacketBackend interface {
 	DialTargetPacket(ctx context.Context, subj pipeline.Subject, addr string) (net.PacketConn, error)
 }
 
+type realityUserTable struct {
+	byUUID map[[16]byte]parsedUser
+}
+
 // Server implements a VLESS+REALITY inbound listener with active probing
 // resistance via transparent TCP splicing to Dest.
 type Server struct {
@@ -133,7 +137,7 @@ type Server struct {
 	dest        string
 	serverNames map[string]struct{}
 	maxTimeDiff time.Duration
-	users       []parsedUser
+	users       atomic.Pointer[realityUserTable]
 	backend     inbound.Backend
 	guard       *ssrf.Guard
 	now         func() time.Time
@@ -252,41 +256,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
-	seenUUIDs := make(map[[16]byte]struct{}, len(cfg.Users)+len(cfg.UUIDs))
-	users := make([]parsedUser, 0, len(cfg.Users)+len(cfg.UUIDs))
-	for _, u := range cfg.Users {
-		uid, err := ParseUUID(u.UUID)
-		if err != nil {
-			return nil, fmt.Errorf("reality: user %q: %w", u.ID, err)
-		}
-		if _, dup := seenUUIDs[uid]; dup {
-			continue
-		}
-		seenUUIDs[uid] = struct{}{}
-		id := strings.TrimSpace(u.ID)
-		if id == "" {
-			id = formatUUID(uid)
-		}
-		users = append(users, parsedUser{
-			uuid: uid,
-			id:   id,
-			flow: strings.TrimSpace(u.Flow),
-			tags: maps.Clone(u.Tags),
-		})
-	}
-	for _, raw := range cfg.UUIDs {
-		uid, err := ParseUUID(raw)
-		if err != nil {
-			return nil, fmt.Errorf("reality: %w", err)
-		}
-		if _, dup := seenUUIDs[uid]; dup {
-			continue
-		}
-		seenUUIDs[uid] = struct{}{}
-		users = append(users, parsedUser{
-			uuid: uid,
-			id:   formatUUID(uid),
-		})
+	tbl, err := buildRealityUserTable(cfg.Users, cfg.UUIDs)
+	if err != nil {
+		return nil, err
 	}
 
 	nowFn := cfg.Now
@@ -294,17 +266,76 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		nowFn = time.Now
 	}
 
-	return &Server{
+	srv := &Server{
 		privKey:     privKey,
 		shortIDs:    shortIDs,
 		dest:        dest,
 		serverNames: serverNames,
 		maxTimeDiff: cfg.MaxTimeDiff,
-		users:       users,
 		backend:     cfg.Backend,
 		guard:       cfg.Guard,
 		now:         nowFn,
-	}, nil
+	}
+	srv.users.Store(tbl)
+	return srv, nil
+}
+
+func buildRealityUserTable(rawUsers []ServerUser, uuids []string) (*realityUserTable, error) {
+	byUUID := make(map[[16]byte]parsedUser, len(rawUsers)+len(uuids))
+	for _, u := range rawUsers {
+		uid, err := ParseUUID(u.UUID)
+		if err != nil {
+			return nil, fmt.Errorf("reality: user %q: %w", u.ID, err)
+		}
+		if _, dup := byUUID[uid]; dup {
+			continue
+		}
+		id := strings.TrimSpace(u.ID)
+		if id == "" {
+			id = formatUUID(uid)
+		}
+		byUUID[uid] = parsedUser{
+			uuid: uid,
+			id:   id,
+			flow: strings.TrimSpace(u.Flow),
+			tags: maps.Clone(u.Tags),
+		}
+	}
+	for _, raw := range uuids {
+		uid, err := ParseUUID(raw)
+		if err != nil {
+			return nil, fmt.Errorf("reality: %w", err)
+		}
+		if _, dup := byUUID[uid]; dup {
+			continue
+		}
+		byUUID[uid] = parsedUser{
+			uuid: uid,
+			id:   formatUUID(uid),
+		}
+	}
+	return &realityUserTable{byUUID: byUUID}, nil
+}
+
+// UpdateUsers atomically replaces the active VLESS+REALITY UUID table on s.
+func (s *Server) UpdateUsers(cfg inbound.UserUpdateConfig) error {
+	if s == nil {
+		return nil
+	}
+	raw := make([]ServerUser, 0, len(cfg.Users))
+	for _, u := range cfg.Users {
+		raw = append(raw, ServerUser{
+			ID:   u.ID,
+			UUID: u.UUID,
+			Flow: u.Flow,
+		})
+	}
+	tbl, err := buildRealityUserTable(raw, cfg.UUIDs)
+	if err != nil {
+		return err
+	}
+	s.users.Store(tbl)
+	return nil
 }
 
 // Serve accepts connections on ln until ln is closed or Shutdown is called.
@@ -796,15 +827,12 @@ func readVLESSRequest(r io.Reader) (vlessRequest, error) {
 }
 
 func (s *Server) authenticateUUID(raw [16]byte) (parsedUser, bool) {
-	var matched parsedUser
-	found := 0
-	for i := range s.users {
-		if subtle.ConstantTimeCompare(raw[:], s.users[i].uuid[:]) == 1 {
-			matched = s.users[i]
-			found = 1
-		}
+	tbl := s.users.Load()
+	if tbl == nil {
+		return parsedUser{}, false
 	}
-	return matched, found == 1
+	u, ok := tbl.byUUID[raw]
+	return u, ok
 }
 
 func (s *Server) checkGuardHostPort(host string, port uint16) error {

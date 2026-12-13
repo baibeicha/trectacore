@@ -179,6 +179,21 @@ type OutboundStats struct {
 	Errors   uint64 `json:"errors"`
 }
 
+// SubjectTrafficStats holds lock-free per-subject traffic counters.
+type SubjectTrafficStats struct {
+	BytesIn  int64 `json:"bytes_in"`
+	BytesOut int64 `json:"bytes_out"`
+	Requests int64 `json:"requests"`
+	Active   int64 `json:"active"`
+}
+
+type subjectCounter struct {
+	bytesIn  atomic.Int64
+	bytesOut atomic.Int64
+	requests atomic.Int64
+	active   atomic.Int64
+}
+
 // StatsSnapshot provides lock-free runtime counters from Engine.
 type StatsSnapshot struct {
 	ActiveConns     int64                    `json:"active_conns"`
@@ -363,6 +378,8 @@ type managedListener struct {
 }
 
 type activeListenerEntry struct {
+	name    string
+	typ     string
 	ln      net.Listener
 	srv     inbound.ListenerServer
 	managed *managedListener
@@ -393,6 +410,7 @@ type Engine struct {
 	bypassIfIdx   atomic.Uint32
 	mode          atomic.Value // string (ModeRule | ModeGlobal | ModeDirect)
 	outboundStats sync.Map     // map[string]*outboundCounter
+	subjectStats  sync.Map     // map[string]*subjectCounter
 
 	closed           atomic.Bool
 	reloadMu         sync.Mutex
@@ -927,6 +945,8 @@ func (e *Engine) removeActiveListener(target *activeListenerEntry) {
 
 func (e *Engine) launchManagedListener(ml *managedListener, errCh chan error) {
 	entry := &activeListenerEntry{
+		name:    ml.cfg.Name,
+		typ:     ml.cfg.Type,
 		ln:      ml.ln,
 		srv:     ml.srv,
 		managed: ml,
@@ -1131,7 +1151,7 @@ func (e *Engine) Serve(ln net.Listener) error {
 		srv = inbound.NewMixed(e)
 	}
 
-	entry := &activeListenerEntry{ln: ln, srv: srv}
+	entry := &activeListenerEntry{typ: "mixed", ln: ln, srv: srv}
 	e.mu.Lock()
 	if e.closed.Load() {
 		e.mu.Unlock()
@@ -1165,7 +1185,7 @@ func (e *Engine) ServeListener(cfg ListenerConfig, ln net.Listener) error {
 		return err
 	}
 
-	entry := &activeListenerEntry{ln: ln, srv: srv}
+	entry := &activeListenerEntry{name: cfg.Name, typ: cfg.Type, ln: ln, srv: srv}
 	e.mu.Lock()
 	if e.closed.Load() {
 		e.mu.Unlock()
@@ -1193,7 +1213,68 @@ func (e *Engine) DialTarget(ctx context.Context, subj pipeline.Subject, network,
 		return nil, ErrEngineClosed
 	}
 	conn, _, err := e.dial(ctx, network, addr, subj, "")
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	sc := e.getSubjectCounter(subj.ID)
+	if sc != nil {
+		sc.requests.Add(1)
+		sc.active.Add(1)
+	}
+	tc := &trackedConn{
+		Conn: conn,
+		sc:   sc,
+	}
+	if subj.ID != "" {
+		host, _, _ := net.SplitHostPort(addr)
+		tc.unregister = e.tunnels.Register(subj.ID, host, func(string) {
+			_ = tc.Close()
+		})
+	}
+	return tc, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	sc         *subjectCounter
+	unregister func()
+	once       sync.Once
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.sc != nil {
+		c.sc.bytesIn.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.sc != nil {
+		c.sc.bytesOut.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		if c.unregister != nil {
+			c.unregister()
+		}
+		if c.sc != nil {
+			c.sc.active.Add(-1)
+		}
+	})
+	return err
 }
 
 // DialPacket implements inbound.Backend for SOCKS5 UDP ASSOCIATE relays.
@@ -1409,36 +1490,53 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	}
 
 	e.activeConns.Add(1)
+	sc := e.getSubjectCounter(meta.Subject.ID)
+	if sc != nil {
+		sc.requests.Add(1)
+		sc.active.Add(1)
+	}
 	e.emit(pipeline.TrafficEvent{
 		Request:  meta,
 		Outbound: usedName,
 		Duration: time.Since(start),
 		State:    pipeline.EventStateOpen,
 	})
-	return &trackedPacketConn{
+	tpc := &trackedPacketConn{
 		PacketConn: pc,
 		engine:     e,
 		meta:       meta,
 		outbound:   usedName,
 		start:      start,
-	}, nil
+		sc:         sc,
+	}
+	if meta.Subject.ID != "" {
+		tpc.unregister = e.tunnels.Register(meta.Subject.ID, meta.Host, func(string) {
+			_ = tpc.Close()
+		})
+	}
+	return tpc, nil
 }
 
 type trackedPacketConn struct {
 	net.PacketConn
-	engine   *Engine
-	meta     pipeline.RequestMeta
-	outbound string
-	start    time.Time
-	bytesIn  atomic.Int64
-	bytesOut atomic.Int64
-	once     sync.Once
+	engine     *Engine
+	meta       pipeline.RequestMeta
+	outbound   string
+	start      time.Time
+	sc         *subjectCounter
+	unregister func()
+	bytesIn    atomic.Int64
+	bytesOut   atomic.Int64
+	once       sync.Once
 }
 
 func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if n > 0 {
 		c.bytesIn.Add(int64(n))
+		if c.sc != nil {
+			c.sc.bytesIn.Add(int64(n))
+		}
 	}
 	return n, addr, err
 }
@@ -1447,6 +1545,9 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	n, err := c.PacketConn.WriteTo(p, addr)
 	if n > 0 {
 		c.bytesOut.Add(int64(n))
+		if c.sc != nil {
+			c.sc.bytesOut.Add(int64(n))
+		}
 	}
 	return n, err
 }
@@ -1454,6 +1555,12 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (c *trackedPacketConn) Close() error {
 	err := c.PacketConn.Close()
 	c.once.Do(func() {
+		if c.unregister != nil {
+			c.unregister()
+		}
+		if c.sc != nil {
+			c.sc.active.Add(-1)
+		}
 		c.engine.activeConns.Add(-1)
 		c.engine.emit(pipeline.TrafficEvent{
 			Request:  c.meta,
@@ -1525,6 +1632,136 @@ func (e *Engine) getOutboundCounter(name string) *outboundCounter {
 	c := &outboundCounter{}
 	actual, _ := e.outboundStats.LoadOrStore(name, c)
 	return actual.(*outboundCounter)
+}
+
+func (e *Engine) getSubjectCounter(id string) *subjectCounter {
+	if id == "" {
+		return nil
+	}
+	if v, ok := e.subjectStats.Load(id); ok {
+		return v.(*subjectCounter)
+	}
+	c := &subjectCounter{}
+	actual, _ := e.subjectStats.LoadOrStore(id, c)
+	return actual.(*subjectCounter)
+}
+
+// SubjectStats returns a snapshot of per-subject traffic statistics keyed by Subject.ID.
+func (e *Engine) SubjectStats() map[string]SubjectTrafficStats {
+	stats := make(map[string]SubjectTrafficStats)
+	e.subjectStats.Range(func(k, v any) bool {
+		id := k.(string)
+		c := v.(*subjectCounter)
+		stats[id] = SubjectTrafficStats{
+			BytesIn:  c.bytesIn.Load(),
+			BytesOut: c.bytesOut.Load(),
+			Requests: c.requests.Load(),
+			Active:   c.active.Load(),
+		}
+		return true
+	})
+	return stats
+}
+
+// UpdateUsers performs zero-downtime hot user reload across active listeners
+// implementing inbound.UserUpdater, and immediately revokes active tunnels for
+// any non-empty subject IDs in revokeIDs.
+func (e *Engine) UpdateUsers(listeners []ListenerConfig, revokeIDs []string) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+
+	e.mu.Lock()
+	entries := append([]*activeListenerEntry(nil), e.activeListeners...)
+	e.mu.Unlock()
+
+	var errs []error
+	for _, lcfg := range listeners {
+		matched := matchActiveListeners(entries, lcfg)
+		if len(matched) == 0 {
+			continue
+		}
+		ucfg := toUserUpdateConfig(lcfg)
+		for _, entry := range matched {
+			if updater, ok := entry.srv.(inbound.UserUpdater); ok {
+				if err := updater.UpdateUsers(ucfg); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+
+	for _, id := range revokeIDs {
+		if id != "" {
+			e.RevokeTenant(id, "")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func matchActiveListeners(entries []*activeListenerEntry, lcfg ListenerConfig) []*activeListenerEntry {
+	if lcfg.Name != "" {
+		var matched []*activeListenerEntry
+		for _, entry := range entries {
+			if entry.name == lcfg.Name {
+				matched = append(matched, entry)
+			}
+		}
+		return matched
+	}
+	wantType := strings.ToLower(strings.TrimSpace(lcfg.Type))
+	if wantType == "" {
+		wantType = "mixed"
+	}
+	var matched []*activeListenerEntry
+	for _, entry := range entries {
+		entryType := strings.ToLower(strings.TrimSpace(entry.typ))
+		if entryType == "" {
+			entryType = "mixed"
+		}
+		if entryType == wantType {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) == 1 {
+		return matched
+	}
+	return nil
+}
+
+func toUserUpdateConfig(lcfg ListenerConfig) inbound.UserUpdateConfig {
+	var users []inbound.UserEntry
+	appendUser := func(u ListenerUserConfig) {
+		users = append(users, inbound.UserEntry{
+			ID:       u.ID,
+			Username: u.Username,
+			Password: u.Password,
+			Token:    u.Token,
+			UUID:     u.UUID,
+			Flow:     u.Flow,
+		})
+	}
+	var tokens []string
+	if lcfg.Auth != nil {
+		for _, u := range lcfg.Auth.Users {
+			appendUser(u)
+		}
+		tokens = slices.Clone(lcfg.Auth.Tokens)
+	}
+	for _, u := range lcfg.Users {
+		appendUser(u)
+	}
+	var uuids []string
+	if lcfg.Reality != nil {
+		uuids = slices.Clone(lcfg.Reality.UUIDs)
+	}
+	return inbound.UserUpdateConfig{
+		Users:        users,
+		Tokens:       tokens,
+		Password:     lcfg.Password,
+		PreSharedKey: lcfg.PreSharedKey,
+		UUIDs:        uuids,
+	}
 }
 
 // Snapshot returns current atomic telemetry counters.
@@ -1939,6 +2176,11 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		e.totalReqs.Add(1)
 		e.activeConns.Add(1)
 		defer e.activeConns.Add(-1)
+		if sc := e.getSubjectCounter(meta.Subject.ID); sc != nil {
+			sc.requests.Add(1)
+			sc.active.Add(1)
+			defer sc.active.Add(-1)
+		}
 
 		dialUpstream := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
@@ -2012,6 +2254,12 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 
 	e.activeConns.Add(1)
 	defer e.activeConns.Add(-1)
+	sc := e.getSubjectCounter(meta.Subject.ID)
+	if sc != nil {
+		sc.requests.Add(1)
+		sc.active.Add(1)
+		defer sc.active.Add(-1)
+	}
 
 	var targetIP string
 	if upstreamConn.RemoteAddr() != nil {
@@ -2047,6 +2295,10 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 
 	bytesOut, bytesIn := copyBidirectional(tunnelCtx, clientConn, clientReader, upstreamConn, st.cfg.IdleTimeout)
 	bytesOut += preBytesOut
+	if sc != nil {
+		sc.bytesIn.Add(bytesIn)
+		sc.bytesOut.Add(bytesOut)
+	}
 
 	e.emit(pipeline.TrafficEvent{
 		Request:    meta,

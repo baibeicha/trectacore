@@ -86,13 +86,17 @@ type ssUserEntry struct {
 	tags map[string]string
 }
 
+type ssUserTable struct {
+	entries []ssUserEntry
+}
+
 // Server is an inbound Shadowsocks 2022 TCP+UDP proxy server implementing
 // inbound.ListenerServer.
 type Server struct {
 	method       string
 	spec         cipherSpec
 	aeadOverhead int
-	users        []ssUserEntry
+	users        atomic.Pointer[ssUserTable]
 	backend      inbound.Backend
 	guard        *ssrf.Guard
 	replay       *saltFilter
@@ -135,16 +139,43 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		nowFunc = time.Now
 	}
 
-	return &Server{
+	srv := &Server{
 		method:       method,
 		spec:         cspec,
 		aeadOverhead: sampleAEAD.Overhead(),
-		users:        users,
 		backend:      cfg.Backend,
 		guard:        cfg.Guard,
 		replay:       newSaltFilter(maxSalts),
 		nowFunc:      nowFunc,
-	}, nil
+	}
+	srv.users.Store(&ssUserTable{entries: users})
+	return srv, nil
+}
+
+// UpdateUsers atomically replaces the active Shadowsocks 2022 user PSK table on s.
+func (s *Server) UpdateUsers(cfg inbound.UserUpdateConfig) error {
+	if s == nil {
+		return nil
+	}
+	if len(cfg.Users) == 0 && strings.TrimSpace(cfg.PreSharedKey) == "" && strings.TrimSpace(cfg.Password) == "" {
+		s.users.Store(&ssUserTable{})
+		return nil
+	}
+	rawUsers := make([]inbound.UserSpec, 0, len(cfg.Users))
+	for _, u := range cfg.Users {
+		rawUsers = append(rawUsers, inbound.UserSpec{
+			ID:       u.ID,
+			Username: u.Username,
+			Password: u.Password,
+			Token:    u.Token,
+		})
+	}
+	entries, err := buildSSUsers(s.spec, cfg.PreSharedKey, cfg.Password, rawUsers)
+	if err != nil {
+		return err
+	}
+	s.users.Store(&ssUserTable{entries: entries})
+	return nil
 }
 
 // NewServerFromSpec constructs an inbound Shadowsocks 2022 Server from an inbound.Spec.
@@ -472,18 +503,20 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 		matched     bool
 		rNonce      [nonceSize]byte
 	)
-	for i := range s.users {
-		aead, err := deriveSessionAEAD(s.spec, s.users[i].psk, reqSalt)
-		if err != nil {
-			continue
-		}
-		plain, err := aead.Open(nil, rNonce[:], encFixed, nil)
-		if err == nil {
-			rAEAD = aead
-			fixed = plain
-			matchedUser = s.users[i]
-			matched = true
-			break
+	if tbl := s.users.Load(); tbl != nil {
+		for i := range tbl.entries {
+			aead, err := deriveSessionAEAD(s.spec, tbl.entries[i].psk, reqSalt)
+			if err != nil {
+				continue
+			}
+			plain, err := aead.Open(nil, rNonce[:], encFixed, nil)
+			if err == nil {
+				rAEAD = aead
+				fixed = plain
+				matchedUser = tbl.entries[i]
+				matched = true
+				break
+			}
 		}
 	}
 	if !matched {
@@ -900,15 +933,17 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 			matchedUser ssUserEntry
 			opened      bool
 		)
-		for i := range s.users {
-			sid, pid, b, openErr := openUDPPacket(s.spec, s.users[i].psk, pkt)
-			if openErr == nil {
-				clientSID = sid
-				packetID = pid
-				body = b
-				matchedUser = s.users[i]
-				opened = true
-				break
+		if tbl := s.users.Load(); tbl != nil {
+			for i := range tbl.entries {
+				sid, pid, b, openErr := openUDPPacket(s.spec, tbl.entries[i].psk, pkt)
+				if openErr == nil {
+					clientSID = sid
+					packetID = pid
+					body = b
+					matchedUser = tbl.entries[i]
+					opened = true
+					break
+				}
 			}
 		}
 		if !opened {

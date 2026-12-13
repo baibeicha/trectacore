@@ -153,6 +153,15 @@ func NewHTTPSProxy(cfg HTTPSProxyConfig) (*HTTPSProxy, error) {
 	return p, nil
 }
 
+// UpdateUsers atomically replaces the active user and token credentials on p.
+func (p *HTTPSProxy) UpdateUsers(cfg UserUpdateConfig) error {
+	if p == nil || p.auth == nil {
+		return nil
+	}
+	p.auth.Update(userSpecsFromUpdateConfig(cfg), cfg.Tokens)
+	return nil
+}
+
 // TLSConfig returns a clone of the server TLS configuration.
 func (p *HTTPSProxy) TLSConfig() *tls.Config {
 	if p == nil || p.tlsConfig == nil {

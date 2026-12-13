@@ -7,6 +7,31 @@ import (
 	"sync"
 )
 
+// UserEntry defines a single user credential entry for zero-downtime hot user reload.
+type UserEntry struct {
+	ID       string
+	Username string
+	Password string
+	Token    string
+	UUID     string
+	Flow     string
+}
+
+// UserUpdateConfig carries updated user credentials for a running inbound listener.
+type UserUpdateConfig struct {
+	Users        []UserEntry
+	Tokens       []string
+	Password     string
+	PreSharedKey string
+	UUIDs        []string
+}
+
+// UserUpdater is an optional interface implemented by ListenerServer types that
+// support zero-downtime atomic user credential updates without restarting listeners.
+type UserUpdater interface {
+	UpdateUsers(cfg UserUpdateConfig) error
+}
+
 // Factory constructs a ListenerServer from an inbound Spec.
 type Factory func(spec Spec) (ListenerServer, error)
 
