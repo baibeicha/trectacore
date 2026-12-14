@@ -852,6 +852,9 @@ func (s *Server) handleVLESSTCP(ctx context.Context, tlsSrv *tls.Conn, subj pipe
 	if err := s.checkGuardHostPort(host, port); err != nil {
 		return
 	}
+	if tlsSrv != nil && tlsSrv.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, tlsSrv.RemoteAddr().String())
+	}
 
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	targetConn, err := s.backend.DialTarget(ctx, subj, "tcp", targetAddr)
@@ -870,6 +873,9 @@ func (s *Server) handleVLESSTCP(ctx context.Context, tlsSrv *tls.Conn, subj pipe
 func (s *Server) handleVLESSUDP(ctx context.Context, tlsSrv *tls.Conn, subj pipeline.Subject, host string, port uint16) {
 	if err := s.checkGuardHostPort(host, port); err != nil {
 		return
+	}
+	if tlsSrv != nil && tlsSrv.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, tlsSrv.RemoteAddr().String())
 	}
 
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))

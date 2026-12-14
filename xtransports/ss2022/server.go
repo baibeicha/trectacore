@@ -572,6 +572,9 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 		AuthMethod: "ss2022",
 		Tags:       maps.Clone(matchedUser.tags),
 	}
+	if raw != nil && raw.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, raw.RemoteAddr().String())
+	}
 
 	targetConn, err := s.backend.DialTarget(ctx, subj, "tcp", targetStr)
 	if err != nil {
@@ -993,7 +996,11 @@ func (s *Server) runPacketLoop(ctx context.Context, pc net.PacketConn) error {
 				AuthMethod: "ss2022",
 				Tags:       maps.Clone(matchedUser.tags),
 			}
-			outPkt, dialErr := s.backend.DialPacket(loopCtx, subj)
+			dialCtx := loopCtx
+			if clientAddr != nil {
+				dialCtx = pipeline.WithClientAddr(dialCtx, clientAddr.String())
+			}
+			outPkt, dialErr := s.backend.DialPacket(dialCtx, subj)
 			if dialErr != nil {
 				return
 			}
