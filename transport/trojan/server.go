@@ -493,6 +493,9 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 		AuthMethod: "trojan",
 		Tags:       maps.Clone(user.tags),
 	}
+	if cur != nil && cur.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, cur.RemoteAddr().String())
+	}
 
 	stream := &bufferedConn{Conn: cur, br: br}
 

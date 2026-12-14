@@ -1745,3 +1745,79 @@ func TestEngineGeoIPGeoSiteLazyDNSAndExplainRoute(t *testing.T) {
 		t.Fatal("expected New() error for missing geoip_path")
 	}
 }
+
+func TestDialTargetAuditEventAttribution(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.DenyPrivateNetworks = false
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	events := eng.SubscribeEventsBuffered(subCtx, 256)
+
+	ctx := pipeline.WithClientAddr(context.Background(), "198.51.100.42:51234")
+	subj := pipeline.Subject{ID: "user-alice", AuthMethod: "vless"}
+	conn, err := eng.DialTarget(ctx, subj, "tcp", echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("DialTarget: %v", err)
+	}
+
+	payload := []byte("audit-ping")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	var closedEv *pipeline.TrafficEvent
+	deadline := time.After(3 * time.Second)
+	for closedEv == nil {
+		select {
+		case ev := <-events:
+			if ev.State == pipeline.EventStateClosed && ev.Request.Subject.ID == "user-alice" {
+				evCopy := ev
+				closedEv = &evCopy
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for closed TrafficEvent")
+		}
+	}
+
+	if closedEv.Request.ClientAddr != "198.51.100.42:51234" {
+		t.Fatalf("ClientAddr = %q, want 198.51.100.42:51234", closedEv.Request.ClientAddr)
+	}
+	if closedEv.TargetIP != echoLn.Addr().String() {
+		t.Fatalf("TargetIP = %q, want %q", closedEv.TargetIP, echoLn.Addr().String())
+	}
+	if closedEv.BytesOut < int64(len(payload)) || closedEv.BytesIn < int64(len(payload)) {
+		t.Fatalf("unexpected byte counts: in=%d out=%d", closedEv.BytesIn, closedEv.BytesOut)
+	}
+}

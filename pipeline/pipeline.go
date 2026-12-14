@@ -11,6 +11,27 @@ import (
 	"time"
 )
 
+type clientAddrContextKey struct{}
+
+// WithClientAddr attaches the inbound peer address (ip:port) to ctx for
+// downstream dialing, attribution, and audit telemetry.
+func WithClientAddr(ctx context.Context, addr string) context.Context {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientAddrContextKey{}, addr)
+}
+
+// ClientAddrFromContext extracts an inbound peer address attached via WithClientAddr.
+func ClientAddrFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(clientAddrContextKey{}).(string)
+	return v
+}
+
 // Subject represents an authenticated or tagged caller identity.
 type Subject struct {
 	ID         string            `json:"id"`

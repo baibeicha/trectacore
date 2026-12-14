@@ -1207,23 +1207,37 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.serveProxyHTTP(w, r)
 }
 
-// DialTarget implements inbound.Backend for SOCKS4/SOCKS5 TCP connections.
+// DialTarget implements inbound.Backend for SOCKS4/SOCKS5/VLESS/Trojan/SS2022 TCP connections.
 func (e *Engine) DialTarget(ctx context.Context, subj pipeline.Subject, network, addr string) (net.Conn, error) {
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
-	conn, _, err := e.dial(ctx, network, addr, subj, "")
+	start := time.Now()
+	conn, outboundName, targetIP, meta, err := e.dialWithMeta(ctx, network, addr, subj, "", false)
 	if err != nil {
 		return nil, err
 	}
+	e.activeConns.Add(1)
 	sc := e.getSubjectCounter(subj.ID)
 	if sc != nil {
 		sc.requests.Add(1)
 		sc.active.Add(1)
 	}
+	e.emit(pipeline.TrafficEvent{
+		Request:  meta,
+		Outbound: outboundName,
+		TargetIP: targetIP,
+		Duration: time.Since(start),
+		State:    pipeline.EventStateOpen,
+	})
 	tc := &trackedConn{
-		Conn: conn,
-		sc:   sc,
+		Conn:     conn,
+		engine:   e,
+		meta:     meta,
+		outbound: outboundName,
+		targetIP: targetIP,
+		start:    start,
+		sc:       sc,
 	}
 	if subj.ID != "" {
 		host, _, _ := net.SplitHostPort(addr)
@@ -1236,23 +1250,36 @@ func (e *Engine) DialTarget(ctx context.Context, subj pipeline.Subject, network,
 
 type trackedConn struct {
 	net.Conn
+	engine     *Engine
+	meta       pipeline.RequestMeta
+	outbound   string
+	targetIP   string
+	start      time.Time
 	sc         *subjectCounter
 	unregister func()
+	bytesIn    atomic.Int64
+	bytesOut   atomic.Int64
 	once       sync.Once
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 && c.sc != nil {
-		c.sc.bytesIn.Add(int64(n))
+	if n > 0 {
+		c.bytesIn.Add(int64(n))
+		if c.sc != nil {
+			c.sc.bytesIn.Add(int64(n))
+		}
 	}
 	return n, err
 }
 
 func (c *trackedConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
-	if n > 0 && c.sc != nil {
-		c.sc.bytesOut.Add(int64(n))
+	if n > 0 {
+		c.bytesOut.Add(int64(n))
+		if c.sc != nil {
+			c.sc.bytesOut.Add(int64(n))
+		}
 	}
 	return n, err
 }
@@ -1272,6 +1299,18 @@ func (c *trackedConn) Close() error {
 		}
 		if c.sc != nil {
 			c.sc.active.Add(-1)
+		}
+		if c.engine != nil {
+			c.engine.activeConns.Add(-1)
+			c.engine.emit(pipeline.TrafficEvent{
+				Request:  c.meta,
+				Outbound: c.outbound,
+				TargetIP: c.targetIP,
+				Duration: time.Since(c.start),
+				BytesIn:  c.bytesIn.Load(),
+				BytesOut: c.bytesOut.Load(),
+				State:    pipeline.EventStateClosed,
+			})
 		}
 	})
 	return err
@@ -1311,6 +1350,7 @@ func (e *Engine) ResolvePacketTarget(ctx context.Context, subj pipeline.Subject,
 		Host:        host,
 		Port:        port,
 		Subject:     subj,
+		ClientAddr:  pipeline.ClientAddrFromContext(ctx),
 		ProcessPID:  in.Process.PID,
 		ProcessName: in.Process.Name,
 		ProcessPath: in.Process.Path,
@@ -1404,6 +1444,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 		Host:        host,
 		Port:        uint16(portNum),
 		Subject:     subj,
+		ClientAddr:  pipeline.ClientAddrFromContext(ctx),
 		ProcessPID:  in.Process.PID,
 		ProcessName: in.Process.Name,
 		ProcessPath: in.Process.Path,
@@ -1834,6 +1875,15 @@ func (e *Engine) SubscribeEvents(ctx context.Context) <-chan pipeline.TrafficEve
 	return e.hub.Subscribe(ctx, 128)
 }
 
+// SubscribeEventsBuffered returns a live stream of TrafficEvents with the requested
+// channel buffer size (minimum 128) so high-throughput audit consumers never stall.
+func (e *Engine) SubscribeEventsBuffered(ctx context.Context, bufSize int) <-chan pipeline.TrafficEvent {
+	if bufSize < 128 {
+		bufSize = 128
+	}
+	return e.hub.Subscribe(ctx, bufSize)
+}
+
 // Dialer connects outbound sockets through Engine routing and SSRF policies.
 type Dialer struct {
 	engine         *Engine
@@ -1950,13 +2000,18 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.Subject, method string) (net.Conn, string, error) {
+	conn, usedName, _, _, err := e.dialWithMeta(ctx, network, addr, subj, method, true)
+	return conn, usedName, err
+}
+
+func (e *Engine) dialWithMeta(ctx context.Context, network, addr string, subj pipeline.Subject, method string, emitSuccess bool) (net.Conn, string, string, pipeline.RequestMeta, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, "", fmt.Errorf("trectacore: invalid address %q: %w", addr, err)
+		return nil, "", "", pipeline.RequestMeta{}, fmt.Errorf("trectacore: invalid address %q: %w", addr, err)
 	}
 	portNum, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil || portNum == 0 {
-		return nil, "", fmt.Errorf("trectacore: invalid port %q in %q", portStr, addr)
+		return nil, "", "", pipeline.RequestMeta{}, fmt.Errorf("trectacore: invalid port %q in %q", portStr, addr)
 	}
 
 	in := e.buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
@@ -1968,6 +2023,7 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 		Host:        host,
 		Port:        uint16(portNum),
 		Subject:     subj,
+		ClientAddr:  pipeline.ClientAddrFromContext(ctx),
 		ProcessPID:  in.Process.PID,
 		ProcessName: in.Process.Name,
 		ProcessPath: in.Process.Path,
@@ -1975,23 +2031,23 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 	}
 	if err != nil {
 		e.recordBlocked(meta, outboundName, err)
-		return nil, outboundName, err
+		return nil, outboundName, "", meta, err
 	}
 	if st.guard != nil && st.guard.HasDeniedPort(uint16(portNum)) {
 		blockErr := fmt.Errorf("%w: port %d denied by policy", ssrf.ErrBlocked, portNum)
 		e.recordBlocked(meta, outboundName, blockErr)
-		return nil, outboundName, blockErr
+		return nil, outboundName, "", meta, blockErr
 	}
 	if e.policyEnforcer != nil {
 		if err := e.policyEnforcer.CheckTarget(ctx, subj, network, host, uint16(portNum)); err != nil {
 			e.recordBlocked(meta, outboundName, err)
-			return nil, outboundName, err
+			return nil, outboundName, "", meta, err
 		}
 	}
 	dialer, _, err = e.resolveDirectDialer(ctx, st, outboundName, dialer, subj)
 	if err != nil {
 		e.recordBlocked(meta, outboundName, err)
-		return nil, outboundName, err
+		return nil, outboundName, "", meta, err
 	}
 
 	e.totalReqs.Add(1)
@@ -2033,20 +2089,22 @@ func (e *Engine) dial(ctx context.Context, network, addr string, subj pipeline.S
 			e.blockedReqs.Add(1)
 		}
 		e.emit(ev)
-		return nil, usedName, err
+		return nil, usedName, "", meta, err
 	}
 
 	var targetIP string
 	if conn.RemoteAddr() != nil {
 		targetIP = conn.RemoteAddr().String()
 	}
-	e.emit(pipeline.TrafficEvent{
-		Request:  meta,
-		Outbound: usedName,
-		TargetIP: targetIP,
-		Duration: time.Since(meta.StartedAt),
-	})
-	return conn, usedName, nil
+	if emitSuccess {
+		e.emit(pipeline.TrafficEvent{
+			Request:  meta,
+			Outbound: usedName,
+			TargetIP: targetIP,
+			Duration: time.Since(meta.StartedAt),
+		})
+	}
+	return conn, usedName, targetIP, meta, nil
 }
 
 func (e *Engine) resolveOutbound(ctx context.Context, in router.Input) (*runtimeState, string, transport.Dialer, error) {

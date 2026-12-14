@@ -477,7 +477,8 @@ func (p *HTTPSProxy) handleHTTP2Connect(w http.ResponseWriter, r *http.Request, 
 	}
 	target = ensureTargetPort(target, "443")
 
-	targetConn, err := p.backend.DialTarget(r.Context(), subj, "tcp", target)
+	dialCtx := pipeline.WithClientAddr(r.Context(), r.RemoteAddr)
+	targetConn, err := p.backend.DialTarget(dialCtx, subj, "tcp", target)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, ssrf.ErrBlocked) || errors.Is(err, router.ErrPolicyDenied) {

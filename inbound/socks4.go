@@ -22,6 +22,9 @@ const (
 )
 
 func (m *Mixed) serveSOCKS4(ctx context.Context, pc *PeekConn) error {
+	if pc != nil && pc.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, pc.RemoteAddr().String())
+	}
 	var hdr [8]byte
 	if _, err := io.ReadFull(pc, hdr[:]); err != nil {
 		return err

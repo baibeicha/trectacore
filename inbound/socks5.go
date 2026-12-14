@@ -41,6 +41,9 @@ const (
 )
 
 func (m *Mixed) serveSOCKS5(ctx context.Context, pc *PeekConn) error {
+	if pc != nil && pc.RemoteAddr() != nil {
+		ctx = pipeline.WithClientAddr(ctx, pc.RemoteAddr().String())
+	}
 	subj, err := m.negotiateSOCKS5Auth(pc)
 	if err != nil {
 		return err
