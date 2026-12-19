@@ -501,6 +501,19 @@ func TestSessionReconnectAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first DialContext: %v", err)
 	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if other, err := d.DialContext(stopped, "tcp", "example.com:81"); err == nil {
+		other.Close()
+		t.Fatal("canceled stream opened")
+	}
+	c1.SetDeadline(time.Now().Add(time.Second))
+	if _, err = c1.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(c1, make([]byte, 2)); err != nil {
+		t.Fatal(err)
+	}
 	_ = c1.Close()
 
 	// Simulate broken/idle-closed QUIC session on the server side.

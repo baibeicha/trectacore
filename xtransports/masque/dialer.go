@@ -22,12 +22,12 @@ import (
 )
 
 const (
-	defaultALPN          = "h3"
-	defaultDialTimeout   = 10 * time.Second
-	defaultKeepAlive     = 15 * time.Second
-	defaultMasquePort    = "443"
-	masqueUDPPathPrefix  = "/.well-known/masque/udp/"
-	masqueIPPathPrefix   = "/.well-known/masque/ip/"
+	defaultALPN         = "h3"
+	defaultDialTimeout  = 10 * time.Second
+	defaultKeepAlive    = 15 * time.Second
+	defaultMasquePort   = "443"
+	masqueUDPPathPrefix = "/.well-known/masque/udp/"
+	masqueIPPathPrefix  = "/.well-known/masque/ip/"
 )
 
 // ErrClosed is returned when dialing on a closed MASQUE Dialer.
@@ -383,6 +383,9 @@ func (d *Dialer) openTunnel(ctx context.Context, req *http.Request) (*masqueSess
 		str, err := sess.clientConn.OpenRequestStream(ctx)
 		if err != nil {
 			lastErr = err
+			if sess.alive() {
+				return nil, nil, nil, err
+			}
 			d.invalidateSession(sess)
 			if ctx.Err() != nil || d.isClosed() {
 				return nil, nil, nil, err
@@ -393,6 +396,9 @@ func (d *Dialer) openTunnel(ctx context.Context, req *http.Request) (*masqueSess
 		if err := str.SendRequestHeader(req.Clone(ctx)); err != nil {
 			_ = str.Close()
 			lastErr = err
+			if sess.alive() {
+				return nil, nil, nil, err
+			}
 			d.invalidateSession(sess)
 			if ctx.Err() != nil || d.isClosed() {
 				return nil, nil, nil, err
