@@ -58,12 +58,19 @@ func (e *Engine) ProbeOutbound(ctx context.Context, outboundName, testURL, geoUR
 		res.Error = ErrEngineClosed.Error()
 		return res
 	}
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil {
 		res.Error = ErrEngineClosed.Error()
 		return res
 	}
 
+	return probeInGeneration(ctx, st, nil, outboundName, testURL, geoURL)
+}
+
+// The caller owns a reference to st for the entire batch, including exit geo.
+func probeInGeneration(ctx context.Context, st *runtimeState, group *PoolConfig, outboundName, testURL, geoURL string) ProbeResult {
+	res := ProbeResult{Outbound: outboundName, CheckedAt: time.Now()}
 	if outboundName == "" {
 		outboundName = st.cfg.DefaultOutbound
 		res.Outbound = outboundName
@@ -74,6 +81,15 @@ func (e *Engine) ProbeOutbound(ctx context.Context, outboundName, testURL, geoUR
 		res.Type = "block"
 	}
 
+	timeout := st.cfg.LatencyTest.Timeout
+	if group != nil {
+		if group.Timeout > 0 {
+			timeout = group.Timeout
+		}
+		if testURL == "" {
+			testURL = group.URL
+		}
+	}
 	if testURL == "" {
 		testURL = st.cfg.LatencyTest.URL
 	}
@@ -88,7 +104,6 @@ func (e *Engine) ProbeOutbound(ctx context.Context, outboundName, testURL, geoUR
 	}
 	res.TargetURL = testURL
 
-	timeout := st.cfg.LatencyTest.Timeout
 	if timeout <= 0 {
 		timeout = defaultProbeTimeout
 	}
@@ -206,7 +221,8 @@ func (e *Engine) BenchmarkOutbounds(ctx context.Context, testURL string) []Probe
 	if e == nil || e.closed.Load() {
 		return nil
 	}
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil {
 		return nil
 	}
@@ -345,7 +361,6 @@ func firstNonEmptyTrimmed(vals ...string) string {
 	return ""
 }
 
-
 // GroupBenchmarkResult reports the outcome of benchmarking all members of a proxy group/pool.
 type GroupBenchmarkResult struct {
 	Group     string        `json:"group"`
@@ -366,7 +381,8 @@ func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL 
 	if e == nil || e.closed.Load() {
 		return GroupBenchmarkResult{}, ErrEngineClosed
 	}
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil {
 		return GroupBenchmarkResult{}, ErrEngineClosed
 	}
@@ -375,12 +391,7 @@ func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL 
 		return GroupBenchmarkResult{}, fmt.Errorf("trectacore: group %q not found", groupName)
 	}
 
-	if testURL == "" {
-		if obCfg, exists := st.outboundCfgs[groupName]; exists && obCfg.Pool != nil && obCfg.Pool.URL != "" {
-			testURL = obCfg.Pool.URL
-		}
-	}
-
+	group := st.outboundCfgs[groupName].Pool
 	status := p.Status()
 	results := make([]ProbeResult, len(status.Members))
 	if len(status.Members) > 0 {
@@ -397,13 +408,16 @@ func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL 
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
-					results[idx] = e.ProbeOutbound(ctx, status.Members[idx].Name, testURL, "")
+					results[idx] = probeInGeneration(ctx, st, group, status.Members[idx].Name, testURL, "")
 				}
 			}()
 		}
 		wg.Wait()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return GroupBenchmarkResult{Group: groupName, Results: results}, err
+	}
 	latencies := make(map[string]time.Duration, len(results))
 	dead := make(map[string]bool)
 	for _, r := range results {
@@ -414,6 +428,10 @@ func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL 
 		}
 	}
 	p.UpdateBatch(latencies, dead)
+	if p.Leader() != status.Leader {
+		st.selection.Add(1)
+		st.closeIdleTransports()
+	}
 
 	slices.SortFunc(results, func(a, b ProbeResult) int {
 		if a.OK != b.OK {
@@ -442,7 +460,7 @@ func (e *Engine) BenchmarkGroup(ctx context.Context, groupName, testURL, geoURL 
 			}
 		}
 		if leaderOK {
-			geoRes := e.ProbeOutbound(ctx, updated.Leader, testURL, geoURL)
+			geoRes := probeInGeneration(ctx, st, group, updated.Leader, testURL, geoURL)
 			winnerGeo = &geoRes
 		}
 	}
@@ -481,7 +499,8 @@ func (e *Engine) CheckLeaks(ctx context.Context) LeakCheckResult {
 		res.ProxyProbe.Error = ErrEngineClosed.Error()
 		return res
 	}
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil {
 		res.DirectProbe.Error = ErrEngineClosed.Error()
 		res.ProxyProbe.Error = ErrEngineClosed.Error()

@@ -138,7 +138,42 @@ func (d *DirectDialer) DialPacket(ctx context.Context, addr string) (net.PacketC
 	lc := net.ListenConfig{
 		Control: localBindControl(len(d.localIP) > 0, d.packetControl),
 	}
-	return lc.ListenPacket(ctx, "udp", laddr)
+	var target *net.UDPAddr
+	if addr != "" {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip, err := netip.ParseAddr(host); err != nil {
+			var ips []netip.Addr
+			if d.resolver != nil {
+				ips, err = d.resolver.LookupIP(ctx, "ip", host)
+			} else {
+				ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("direct: no addresses for %q", host)
+			}
+			ip = ips[0]
+			if d.guard != nil {
+				if err := d.checkPacketTarget(net.JoinHostPort(ip.String(), port)); err != nil {
+					return nil, err
+				}
+			}
+			target, err = net.ResolveUDPAddr("udp", net.JoinHostPort(ip.String(), port))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	pc, err := lc.ListenPacket(ctx, "udp", laddr)
+	if err != nil || target == nil {
+		return pc, err
+	}
+	return &domainPacketConn{PacketConn: pc, name: addr, target: target}, nil
 }
 
 func (d *DirectDialer) checkPacketTarget(addr string) error {
@@ -270,4 +305,18 @@ func (r *Registry) Build(spec Spec) (Dialer, error) {
 		return nil, fmt.Errorf("transport: unsupported outbound type %q", spec.Type)
 	}
 	return f(spec)
+}
+
+// domainPacketConn translates only the domain selected at dial time.
+type domainPacketConn struct {
+	net.PacketConn
+	name   string
+	target *net.UDPAddr
+}
+
+func (c *domainPacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
+	if a != nil && a.String() == c.name {
+		a = c.target
+	}
+	return c.PacketConn.WriteTo(b, a)
 }

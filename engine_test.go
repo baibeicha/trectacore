@@ -497,7 +497,7 @@ func serveMinimalUDPDNS(pc net.PacketConn, ip4 [4]byte) {
 
 		resp := make([]byte, 0, qEnd+16)
 		resp = append(resp, req[:2]...)
-		resp = append(resp, 0x81, 0x80) // standard response, no error
+		resp = append(resp, 0x81, 0x80)  // standard response, no error
 		resp = append(resp, req[4:6]...) // QDCOUNT
 		if qtype == 1 {
 			resp = append(resp, 0x00, 0x01) // ANCOUNT = 1
@@ -642,6 +642,9 @@ func TestEngineChaosVCRAndMITM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VCR record: %v", err)
 	}
+	if _, err := io.Copy(io.Discard, respRec.Body); err != nil {
+		t.Fatal(err)
+	}
 	_ = respRec.Body.Close()
 	_ = recEng.Shutdown(context.Background())
 
@@ -774,8 +777,10 @@ func (m *mockUDPEchoPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (m *mockUDPEchoPacketConn) Close() error                       { return nil }
-func (m *mockUDPEchoPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345} }
+func (m *mockUDPEchoPacketConn) Close() error { return nil }
+func (m *mockUDPEchoPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
 func (m *mockUDPEchoPacketConn) SetDeadline(time.Time) error      { return nil }
 func (m *mockUDPEchoPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (m *mockUDPEchoPacketConn) SetWriteDeadline(time.Time) error { return nil }
@@ -1015,6 +1020,9 @@ func TestEngineConnectEmitsOpenBeforeClose(t *testing.T) {
 			_ = c.Close()
 			t.Fatalf("unexpected CONNECT open event: %+v", ev)
 		}
+		if eng.Snapshot().ActiveConns != 1 {
+			t.Fatal("CONNECT missing", eng.Snapshot())
+		}
 		openID = ev.Request.ID
 	case <-time.After(time.Second):
 		_ = c.Close()
@@ -1041,6 +1049,13 @@ func TestEngineConnectEmitsOpenBeforeClose(t *testing.T) {
 		t.Fatal("timed out waiting for CONNECT close event")
 	}
 
+	deadline := time.Now().Add(time.Second)
+	for eng.Snapshot().ActiveConns != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if eng.Snapshot().ActiveConns != 0 {
+		t.Fatal("connection not released")
+	}
 	if recent := eng.RecentEvents(10); len(recent) != 1 || recent[0].State != pipeline.EventStateClosed || recent[0].BytesIn != 5 {
 		t.Fatalf("expected 1 updated CONNECT event in RingBuffer, got %+v", recent)
 	}
@@ -1091,8 +1106,13 @@ func TestEngineReloadAndShutdownCloserDrain(t *testing.T) {
 		t.Fatal("expected old closer outbound to remain open while ActiveConns > 0")
 	}
 
-	// Closing the active connection should let the drained old outbound close.
+	if eng.Snapshot().ActiveConns != 1 {
+		t.Fatal("UDP missing")
+	}
 	_ = pc.Close()
+	if eng.Snapshot().ActiveConns != 0 {
+		t.Fatal("UDP left active")
+	}
 	select {
 	case <-first.closeCh:
 	case <-time.After(2 * time.Second):
@@ -1109,7 +1129,6 @@ func TestEngineReloadAndShutdownCloserDrain(t *testing.T) {
 		t.Fatal("expected active outbound to be closed on Shutdown")
 	}
 }
-
 
 func TestEngineModeGroupFilterStatsAndExplainRoute(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

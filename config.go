@@ -40,19 +40,19 @@ func NormalizeMode(mode string) (string, error) {
 
 // Config defines the runtime configuration for a trectacore Engine.
 type Config struct {
-	Version         int                  `json:"version" yaml:"version"`
-	Mode            string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "rule" (default) | "global" | "direct"
-	Listeners       []ListenerConfig     `json:"listeners" yaml:"listeners"`
-	ControlAPIAddr  string               `json:"control_api_addr,omitempty" yaml:"control_api_addr,omitempty"`
-	Egress          *EgressConfig        `json:"egress,omitempty" yaml:"egress,omitempty"`
-	DNS             DNSConfig            `json:"dns" yaml:"dns"`
-	Geo             GeoConfig            `json:"geo,omitempty" yaml:"geo,omitempty"`
-	SSRF            SSRFConfig           `json:"ssrf" yaml:"ssrf"`
-	Chaos           chaos.Policy         `json:"chaos" yaml:"chaos"`
-	VCR             VCRConfig            `json:"vcr" yaml:"vcr"`
-	MITM            MITMConfig           `json:"mitm" yaml:"mitm"`
-	TUN             TUNConfig            `json:"tun" yaml:"tun"`
-	SysProxy        SysProxyConfig       `json:"sysproxy" yaml:"sysproxy"`
+	Version           int                  `json:"version" yaml:"version"`
+	Mode              string               `json:"mode,omitempty" yaml:"mode,omitempty"` // "rule" (default) | "global" | "direct"
+	Listeners         []ListenerConfig     `json:"listeners" yaml:"listeners"`
+	ControlAPIAddr    string               `json:"control_api_addr,omitempty" yaml:"control_api_addr,omitempty"`
+	Egress            *EgressConfig        `json:"egress,omitempty" yaml:"egress,omitempty"`
+	DNS               DNSConfig            `json:"dns" yaml:"dns"`
+	Geo               GeoConfig            `json:"geo,omitempty" yaml:"geo,omitempty"`
+	SSRF              SSRFConfig           `json:"ssrf" yaml:"ssrf"`
+	Chaos             chaos.Policy         `json:"chaos" yaml:"chaos"`
+	VCR               VCRConfig            `json:"vcr" yaml:"vcr"`
+	MITM              MITMConfig           `json:"mitm" yaml:"mitm"`
+	TUN               TUNConfig            `json:"tun" yaml:"tun"`
+	SysProxy          SysProxyConfig       `json:"sysproxy" yaml:"sysproxy"`
 	Subjects          []SubjectConfig      `json:"subjects" yaml:"subjects"`
 	Outbounds         []OutboundConfig     `json:"outbounds" yaml:"outbounds"`
 	Routes            []RouteConfig        `json:"routes" yaml:"routes"`
@@ -60,11 +60,11 @@ type Config struct {
 	RuleProfiles      []RuleProfileConfig  `json:"rule_profiles,omitempty" yaml:"rule_profiles,omitempty"`
 	ActiveRuleProfile string               `json:"active_rule_profile,omitempty" yaml:"active_rule_profile,omitempty"`
 	DefaultOutbound   string               `json:"default_outbound" yaml:"default_outbound"`
-	RingBufferSize  int                  `json:"ring_buffer_size" yaml:"ring_buffer_size"`
-	DialTimeout     time.Duration        `json:"dial_timeout" yaml:"dial_timeout"`
-	IdleTimeout     time.Duration        `json:"idle_timeout" yaml:"idle_timeout"`
-	LatencyTest     LatencyConfig        `json:"latency_test,omitempty" yaml:"latency_test,omitempty"`
-	Subscriptions   []SubscriptionConfig `json:"subscriptions,omitempty" yaml:"subscriptions,omitempty"`
+	RingBufferSize    int                  `json:"ring_buffer_size" yaml:"ring_buffer_size"`
+	DialTimeout       time.Duration        `json:"dial_timeout" yaml:"dial_timeout"`
+	IdleTimeout       time.Duration        `json:"idle_timeout" yaml:"idle_timeout"`
+	LatencyTest       LatencyConfig        `json:"latency_test,omitempty" yaml:"latency_test,omitempty"`
+	Subscriptions     []SubscriptionConfig `json:"subscriptions,omitempty" yaml:"subscriptions,omitempty"`
 }
 
 // GeoConfig configures GeoIP/GeoSite databases and lazy DNS resolution for GeoIP matching.
@@ -493,6 +493,8 @@ func (c *Config) ApplyRuleProfile(profileName string) error {
 
 // MatchRule describes matching predicates for routing decisions.
 type MatchRule struct {
+	MatchAll bool `json:"match_all,omitempty" yaml:"match_all,omitempty"`
+
 	Subjects       []string          `json:"subjects,omitempty" yaml:"subjects,omitempty"`
 	SubjectTags    map[string]string `json:"subject_tags,omitempty" yaml:"subject_tags,omitempty"`
 	Protocols      []string          `json:"protocols,omitempty" yaml:"protocols,omitempty"`
@@ -678,6 +680,9 @@ func (c *Config) Validate() error {
 					}
 				}
 				for _, r := range node.Rules {
+					if err := r.Match.Validate(); err != nil {
+						return fmt.Errorf("route %q: %w", r.Outbound, err)
+					}
 					if r.Outbound != "" {
 						if _, ok := outboundNames[r.Outbound]; !ok {
 							return fmt.Errorf("trectacore: graph %q node %q references unknown outbound %q", ob.Name, nodeName, r.Outbound)
@@ -704,6 +709,9 @@ func (c *Config) Validate() error {
 	}
 
 	for i, r := range c.Routes {
+		if err := r.Match.Validate(); err != nil {
+			return fmt.Errorf("route %q: %w", r.Outbound, err)
+		}
 		if _, ok := outboundNames[r.Outbound]; !ok {
 			return fmt.Errorf("trectacore: routes[%d] references unknown outbound %q", i, r.Outbound)
 		}
@@ -726,6 +734,9 @@ func (c *Config) Validate() error {
 			}
 		}
 		for j, r := range g.Routes {
+			if err := r.Match.Validate(); err != nil {
+				return fmt.Errorf("route %q: %w", r.Outbound, err)
+			}
 			out := r.Outbound
 			if out == "" {
 				out = g.Outbound
@@ -955,3 +966,6 @@ func validatePoolCycles(poolMembers map[string][]string) error {
 	}
 	return nil
 }
+
+// Validate checks every predicate, including nested and disabled rules.
+func (m MatchRule) Validate() error { return toRouterMatchOnly(m).Validate() }

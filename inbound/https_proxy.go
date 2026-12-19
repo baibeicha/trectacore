@@ -47,16 +47,17 @@ type HTTPSProxyConfig struct {
 // HTTPSProxy is a TLS-terminating HTTP/1.1 and HTTP/2 forward/CONNECT proxy
 // that disguises unauthenticated probes behind a configurable masquerade fallback.
 type HTTPSProxy struct {
-	backend   Backend
-	auth      *Authenticator
-	tlsConfig *tls.Config
-	acmeMgr   *autocert.Manager
-	acmeCfg   *ACMESpec
-	transport *TransportSpec
-	fallback  http.Handler
-	fbTransp  *http.Transport
-	tunnels   *TunnelRegistry
-	errorLog  *log.Logger
+	sharedTunnels bool
+	backend       Backend
+	auth          *Authenticator
+	tlsConfig     *tls.Config
+	acmeMgr       *autocert.Manager
+	acmeCfg       *ACMESpec
+	transport     *TransportSpec
+	fallback      http.Handler
+	fbTransp      *http.Transport
+	tunnels       *TunnelRegistry
+	errorLog      *log.Logger
 
 	mu         sync.Mutex
 	httpServer *http.Server
@@ -120,7 +121,7 @@ func NewHTTPSProxy(cfg HTTPSProxyConfig) (*HTTPSProxy, error) {
 		tunnels = NewTunnelRegistry()
 	}
 
-	p := &HTTPSProxy{
+	p := &HTTPSProxy{sharedTunnels: cfg.Tunnels != nil,
 		backend:   cfg.Backend,
 		auth:      auth,
 		tlsConfig: tlsConfig,
@@ -289,7 +290,7 @@ func (p *HTTPSProxy) Shutdown(ctx context.Context) error {
 	}
 
 	drainErrCh := make(chan error, 1)
-	if p.tunnels != nil {
+	if !p.sharedTunnels && p.tunnels != nil {
 		go func() {
 			drainErrCh <- p.tunnels.Drain(drainCtx)
 		}()

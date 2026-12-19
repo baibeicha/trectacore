@@ -3,10 +3,12 @@
 package pool
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"hash/fnv"
 	"io"
+	"iter"
 	"math"
 	"net"
 	"strings"
@@ -38,7 +40,6 @@ var ErrPacketUnsupported = errors.New("pool: no member supports packet dialing")
 
 const (
 	defaultMaxStickyEntries = 4096
-	stickyEvictInterval     = 64
 )
 
 // MemberSpec defines a single outbound member in a Pool.
@@ -86,6 +87,7 @@ type memberState struct {
 }
 
 type stickyEntry struct {
+	position  *list.Element
 	memberIdx int
 	expiresAt int64
 }
@@ -103,10 +105,10 @@ type Pool struct {
 	selectedMu sync.RWMutex
 	selected   string
 
-	stickyMu     sync.RWMutex
-	sticky       map[string]stickyEntry
-	stickyWrites uint64
-	now          func() time.Time
+	stickyMu    sync.RWMutex
+	sticky      map[string]stickyEntry
+	stickyOrder list.List
+	now         func() time.Time
 }
 
 var (
@@ -180,8 +182,8 @@ func (p *Pool) DialWithKey(ctx context.Context, network, addr, key string) (net.
 	var lastName string
 
 	for i, idx := range candidates {
-		if i > 0 && ctx != nil && ctx.Err() != nil {
-			break
+		if ctx != nil && ctx.Err() != nil {
+			return nil, p.members[idx].name, ctx.Err()
 		}
 		m := p.members[idx]
 		start := p.now()
@@ -222,11 +224,17 @@ func (p *Pool) DialPacketWithKey(ctx context.Context, addr, key string) (net.Pac
 			continue
 		}
 		sawPacketDialer = true
-		if i > 0 && ctx != nil && ctx.Err() != nil {
-			break
+		if ctx != nil && ctx.Err() != nil {
+			return nil, m.name, ctx.Err()
 		}
 		start := p.now()
 		pc, err := pd.DialPacket(ctx, addr)
+		if err == nil && pc == nil {
+			err = errors.New("pool: nil packet connection")
+		}
+		if err != nil && ctx != nil && ctx.Err() != nil {
+			return nil, m.name, ctx.Err()
+		}
 		if err == nil {
 			p.recordSuccess(m, p.now().Sub(start))
 			if i > 0 && p.strategy == StrategyStickySession && key != "" {
@@ -514,6 +522,13 @@ func (p *Pool) lowestEWMALatencyIdx(healthy []int) int {
 
 func (p *Pool) pickIndex(key string) int {
 	nowNano := p.now().UnixNano()
+	if p.strategy == StrategyFallback {
+		for i, m := range p.members {
+			if m.quarantineUntil.Load() <= nowNano {
+				return i
+			}
+		}
+	}
 	healthy := make([]int, 0, len(p.members))
 	earliestIdx := 0
 	earliestUntil := p.members[0].quarantineUntil.Load()
@@ -575,52 +590,46 @@ func (p *Pool) pickIndex(key string) int {
 	}
 }
 
-func (p *Pool) candidateIndices(key string) []int {
-	primary := p.pickIndex(key)
-	n := len(p.members)
-	if n <= 1 {
-		return []int{primary}
-	}
-	nowNano := p.now().UnixNano()
-	candidates := make([]int, 1, n)
-	candidates[0] = primary
-	for off := 1; off < n; off++ {
-		idx := (primary + off) % n
-		if p.members[idx].quarantineUntil.Load() <= nowNano {
-			candidates = append(candidates, idx)
+// Defer scanning backup members until the primary actually fails.
+func (p *Pool) candidateIndices(key string) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		primary := p.pickIndex(key)
+		now := p.now().UnixNano()
+		if !yield(0, primary) {
+			return
+		}
+		rank := 1
+		for off := 1; off < len(p.members); off++ {
+			idx := (primary + off) % len(p.members)
+			if p.members[idx].quarantineUntil.Load() <= now {
+				if !yield(rank, idx) {
+					return
+				}
+				rank++
+			}
 		}
 	}
-	return candidates
 }
 
 func (p *Pool) setSticky(key string, memberIdx int, nowNano int64) {
 	p.stickyMu.Lock()
-	p.stickyWrites++
-	if p.stickyWrites%stickyEvictInterval == 0 || len(p.sticky) >= defaultMaxStickyEntries {
-		for k, entry := range p.sticky {
-			if entry.expiresAt <= nowNano {
-				delete(p.sticky, k)
-			}
-		}
+	defer p.stickyMu.Unlock()
+	// All entries have the same TTL, so insertion order also orders expiry.
+	var pos *list.Element
+	if old, ok := p.sticky[key]; ok {
+		pos = old.position
+		p.stickyOrder.MoveToBack(pos)
+	} else {
 		if len(p.sticky) >= defaultMaxStickyEntries {
-			toDrop := len(p.sticky) - defaultMaxStickyEntries + 1
-			for k := range p.sticky {
-				if k == key {
-					continue
-				}
-				delete(p.sticky, k)
-				toDrop--
-				if toDrop <= 0 {
-					break
-				}
-			}
+			pos = p.stickyOrder.Front()
+			delete(p.sticky, pos.Value.(string))
+			pos.Value = key
+			p.stickyOrder.MoveToBack(pos)
+		} else {
+			pos = p.stickyOrder.PushBack(key)
 		}
 	}
-	p.sticky[key] = stickyEntry{
-		memberIdx: memberIdx,
-		expiresAt: nowNano + p.stickyTTL.Nanoseconds(),
-	}
-	p.stickyMu.Unlock()
+	p.sticky[key] = stickyEntry{position: pos, memberIdx: memberIdx, expiresAt: nowNano + p.stickyTTL.Nanoseconds()}
 }
 
 func (p *Pool) recordSuccess(m *memberState, latency time.Duration) {

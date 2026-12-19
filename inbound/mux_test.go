@@ -638,3 +638,44 @@ func TestMixedUnsupportedProtocol(t *testing.T) {
 		t.Fatalf("ServeConn err = %v, want ErrUnsupportedProtocol", err)
 	}
 }
+
+type signalingListener struct {
+	net.Listener
+	entered chan struct{}
+}
+
+func (s signalingListener) Accept() (net.Conn, error) { close(s.entered); return s.Listener.Accept() }
+
+func TestExternalListenerShutdownJoinsHTTP(t *testing.T) {
+	for range 20 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := NewMixed(&mockBackend{})
+		entered, done := make(chan struct{}), make(chan error, 1)
+		go func() { done <- m.Serve(signalingListener{ln, entered}) }()
+		<-entered
+		ln.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Serve stuck")
+		}
+		select {
+		case <-m.baseCtx.Done():
+		default:
+			t.Fatal("listener context alive")
+		}
+		joined := make(chan struct{})
+		go func() { m.activeWg.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Fatal("HTTP worker alive")
+		}
+	}
+}

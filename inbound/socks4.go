@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -24,6 +25,7 @@ const (
 func (m *Mixed) serveSOCKS4(ctx context.Context, pc *PeekConn) error {
 	if pc != nil && pc.RemoteAddr() != nil {
 		ctx = pipeline.WithClientAddr(ctx, pc.RemoteAddr().String())
+		ctx = context.WithValue(ctx, http.LocalAddrContextKey, pc.LocalAddr())
 	}
 	var hdr [8]byte
 	if _, err := io.ReadFull(pc, hdr[:]); err != nil {

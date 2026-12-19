@@ -196,6 +196,9 @@ type subjectCounter struct {
 
 // StatsSnapshot provides lock-free runtime counters from Engine.
 type StatsSnapshot struct {
+	BytesIn         int64                    `json:"bytes_in"`
+	BytesOut        int64                    `json:"bytes_out"`
+	DroppedEvents   uint64                   `json:"dropped_events"`
 	ActiveConns     int64                    `json:"active_conns"`
 	TotalRequests   int64                    `json:"total_requests"`
 	BlockedRequests int64                    `json:"blocked_requests"`
@@ -207,6 +210,8 @@ type StatsSnapshot struct {
 // RouteExplanation describes how Engine would authorize and route a request
 // without opening an upstream connection.
 type RouteExplanation struct {
+	Outcome          string           `json:"outcome"`
+	ExecutionError   string           `json:"execution_error,omitempty"`
 	Mode             string           `json:"mode"`
 	Allowed          bool             `json:"allowed"`
 	DeniedReason     string           `json:"denied_reason,omitempty"`
@@ -229,6 +234,8 @@ type outboundCounter struct {
 const maxDynamicHTTPClients = 256
 
 type runtimeState struct {
+	refs            atomic.Int64
+	selection       atomic.Uint64
 	cfg             *Config
 	mode            string
 	guard           *ssrf.Guard
@@ -265,8 +272,8 @@ func (s *runtimeState) closeIdleTransports() {
 
 func (s *runtimeState) closeOutbounds() {
 	s.closeOnce.Do(func() {
-		for _, c := range s.closers {
-			_ = c.Close()
+		for i := len(s.closers) - 1; i >= 0; i-- {
+			_ = s.closers[i].Close()
 		}
 	})
 }
@@ -388,19 +395,21 @@ type activeListenerEntry struct {
 // Engine is the central trectacore runtime supporting in-process microservice
 // clients, embedded proxy servers, atomic config hot-reload, and live telemetry.
 type Engine struct {
-	registry        *transport.Registry
-	inboundRegistry *inbound.Registry
-	vcrStore        vcr.Store
-	mitmCA          *mitm.CA
-	mitmConfig      *mitm.Config
-	geoMatcher      geo.Matcher
-	processLookup   ProcessLookupFunc
-	policyEnforcer  TargetPolicyEnforcer
-	state           atomic.Pointer[runtimeState]
-	ring            *pipeline.RingBuffer
-	captures        *captureRing
-	hub             *pipeline.EventHub
-	tunnels         *inbound.TunnelRegistry
+	publishMu         sync.RWMutex
+	bytesIn, bytesOut atomic.Int64
+	registry          *transport.Registry
+	inboundRegistry   *inbound.Registry
+	vcrStore          vcr.Store
+	mitmCA            *mitm.CA
+	mitmConfig        *mitm.Config
+	geoMatcher        geo.Matcher
+	processLookup     ProcessLookupFunc
+	policyEnforcer    TargetPolicyEnforcer
+	state             atomic.Pointer[runtimeState]
+	ring              *pipeline.RingBuffer
+	captures          *captureRing
+	hub               *pipeline.EventHub
+	tunnels           *inbound.TunnelRegistry
 
 	activeConns   atomic.Int64
 	totalReqs     atomic.Int64
@@ -523,9 +532,14 @@ func (e *Engine) SetGroupSelected(groupName, memberName string) error {
 	if !ok {
 		return fmt.Errorf("trectacore: group %q not found", groupName)
 	}
+	if p.Status().Selected == memberName && memberName != "" {
+		return nil
+	}
 	if !p.SetSelected(memberName) {
 		return fmt.Errorf("trectacore: member %q not found in group %q", memberName, groupName)
 	}
+	st.selection.Add(1)
+	st.closeIdleTransports()
 	return nil
 }
 
@@ -547,61 +561,33 @@ func (e *Engine) GroupStatuses() map[string]pool.PoolStatus {
 
 // ExplainRoute evaluates authorization and routing for in without dialing.
 func (e *Engine) ExplainRoute(in router.Input) RouteExplanation {
-	mode := e.Mode()
-	exp := RouteExplanation{
-		Mode:             mode,
-		MatchedRuleIndex: -1,
-	}
-	if e == nil || e.closed.Load() {
+	exp := RouteExplanation{MatchedRuleIndex: -1, Outcome: "denied"}
+	if e == nil {
 		exp.DeniedReason = ErrEngineClosed.Error()
 		return exp
 	}
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil {
 		exp.DeniedReason = ErrEngineClosed.Error()
 		return exp
 	}
-	if err := st.router.Authorize(in); err != nil {
-		exp.DeniedReason = err.Error()
+	_, _, _, err := e.decide(context.Background(), st, in, &exp)
+	if !exp.Allowed {
 		return exp
 	}
-	exp.Allowed = true
-
-	in, resolvedIP := attachLazyDestIP(context.Background(), st, in)
-
-	switch mode {
-	case ModeDirect:
-		exp.TargetOutbound = "direct"
-		exp.MatchedSource = "mode_direct"
-	case ModeGlobal:
-		target := st.cfg.DefaultOutbound
-		if target == "" {
-			target = "direct"
+	exp.Outcome = "routed"
+	if err != nil {
+		exp.ExecutionError = err.Error()
+		exp.Outcome = "error"
+		if errors.Is(err, ErrOutboundBlocked) {
+			exp.Outcome = "blocked"
 		}
-		exp.TargetOutbound = target
-		exp.MatchedSource = "mode_global"
-	default:
-		out, idx, src := st.router.MatchWithDetail(in, st.validOutbounds)
-		exp.TargetOutbound = out
-		exp.MatchedRuleIndex = idx
-		if idx >= 0 && idx < len(st.ruleGroups) {
-			exp.MatchedRuleGroup = st.ruleGroups[idx]
-		}
-		exp.MatchedSource = src
 	}
-
 	if p, ok := st.pools[exp.TargetOutbound]; ok {
 		ps := p.Status()
 		exp.PoolStatus = &ps
 		exp.ResolvedLeader = ps.Leader
-	}
-	if g, ok := st.graphs[exp.TargetOutbound]; ok {
-		if hops, err := g.Resolve(in, st.validOutbounds); err == nil {
-			exp.GraphHops = hops
-		}
-	}
-	if resolvedIP.IsValid() {
-		exp.DestIP = resolvedIP.String()
 	}
 	return exp
 }
@@ -674,6 +660,12 @@ func (e *Engine) Reload(cfg *Config) error {
 		return err
 	}
 
+	e.publishMu.Lock()
+	defer e.publishMu.Unlock()
+	if e.closed.Load() {
+		st.dispose()
+		return ErrEngineClosed
+	}
 	if listenActive {
 		if err := e.reconcileListeners(st.cfg.Listeners, st.guard); err != nil {
 			st.closeIdleTransports()
@@ -689,49 +681,48 @@ func (e *Engine) Reload(cfg *Config) error {
 		e.mode.Store(st.mode)
 	}
 	prev := e.state.Swap(st)
+	e.ring.Resize(st.cfg.RingBufferSize)
 	e.reloadCount.Add(1)
 	if prev != nil {
-		prev.closeIdleTransports()
-		if prev.ownsVCRStore && prev.vcrStore != nil {
-			_ = prev.vcrStore.Close()
-		}
-		if len(prev.closers) > 0 {
-			if e.activeConns.Load() == 0 {
-				prev.closeOutbounds()
-			} else {
-				e.drainWG.Add(1)
-				go e.closeStateWhenDrained(prev)
-			}
-		}
+		prev.release()
 	}
 	return nil
 }
 
-func (e *Engine) closeStateWhenDrained(prev *runtimeState) {
-	defer e.drainWG.Done()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(30 * time.Second)
-	defer deadline.Stop()
-
-	for {
-		if e.activeConns.Load() == 0 || e.closed.Load() {
-			prev.closeOutbounds()
-			return
-		}
-		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			prev.closeOutbounds()
-			return
-		}
+// refs counts borrowers. Retirement drops the implicit owner, so -1 means
+// retired with no borrowers. Publication excludes acquiring a retired state.
+func (s *runtimeState) release() {
+	if s != nil && s.refs.Add(-1) == -1 {
+		s.dispose()
 	}
+}
+func (s *runtimeState) dispose() {
+	s.closeIdleTransports()
+	s.closeOutbounds()
+	if s.ownsVCRStore && s.vcrStore != nil {
+		_ = s.vcrStore.Close()
+	}
+}
+func (e *Engine) acquire() *runtimeState {
+	e.publishMu.RLock()
+	defer e.publishMu.RUnlock()
+	if e.closed.Load() {
+		return nil
+	}
+	st := e.state.Load()
+	if st != nil {
+		st.refs.Add(1)
+	}
+	return st
 }
 
 // Shutdown closes active proxy listeners and waits for active proxy connections
 // to drain until ctx expires.
 func (e *Engine) Shutdown(ctx context.Context) error {
-	if !e.closed.CompareAndSwap(false, true) {
+	e.publishMu.Lock()
+	first := e.closed.CompareAndSwap(false, true)
+	e.publishMu.Unlock()
+	if !first {
 		return nil
 	}
 
@@ -799,13 +790,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		errs = append(errs, ctx.Err())
 	}
 
-	if st := e.state.Load(); st != nil {
-		st.closeIdleTransports()
-		st.closeOutbounds()
-		if st.ownsVCRStore && st.vcrStore != nil {
-			_ = st.vcrStore.Close()
-		}
-	}
+	e.state.Load().release()
 	e.hub.Close()
 
 	return errors.Join(errs...)
@@ -1266,8 +1251,14 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.bytesIn.Add(int64(n))
+		if c.engine != nil {
+			c.engine.bytesIn.Add(int64(n))
+		}
 		if c.sc != nil {
 			c.sc.bytesIn.Add(int64(n))
+			if c.engine != nil {
+				c.engine.bytesIn.Add(int64(n))
+			}
 		}
 	}
 	return n, err
@@ -1277,8 +1268,14 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.bytesOut.Add(int64(n))
+		if c.engine != nil {
+			c.engine.bytesOut.Add(int64(n))
+		}
 		if c.sc != nil {
 			c.sc.bytesOut.Add(int64(n))
+			if c.engine != nil {
+				c.engine.bytesOut.Add(int64(n))
+			}
 		}
 	}
 	return n, err
@@ -1344,6 +1341,7 @@ func (e *Engine) ResolvePacketTarget(ctx context.Context, subj pipeline.Subject,
 	start := time.Now()
 	in := e.buildRouterInput(ctx, subj, "udp", "udp", host, port, "", "", "", nil, "")
 	st, outboundName, _, err := e.resolveOutbound(ctx, in)
+	defer st.release()
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    "udp",
@@ -1438,6 +1436,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 	in := e.buildRouterInput(ctx, subj, "udp", "udp", host, uint16(portNum), "", "", "", nil, "")
 
 	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
+	defer st.release()
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    "udp",
@@ -1515,6 +1514,9 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 		err = fmt.Errorf("%w: %s", ErrUDPUnsupported, outboundName)
 	}
 
+	if err == nil && pc == nil {
+		err = ErrUDPUnsupported
+	}
 	if err != nil {
 		ev := pipeline.TrafficEvent{
 			Request:  meta,
@@ -1542,7 +1544,11 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 		Duration: time.Since(start),
 		State:    pipeline.EventStateOpen,
 	})
-	tpc := &trackedPacketConn{
+	st.refs.Add(1)
+	ob := e.getOutboundCounter(outboundName)
+	ob.requests.Add(1)
+	ob.active.Add(1)
+	tpc := &trackedPacketConn{release: func() { ob.active.Add(-1); st.release() },
 		PacketConn: pc,
 		engine:     e,
 		meta:       meta,
@@ -1559,6 +1565,7 @@ func (e *Engine) DialTargetPacket(ctx context.Context, subj pipeline.Subject, ad
 }
 
 type trackedPacketConn struct {
+	release func()
 	net.PacketConn
 	engine     *Engine
 	meta       pipeline.RequestMeta
@@ -1575,8 +1582,14 @@ func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if n > 0 {
 		c.bytesIn.Add(int64(n))
+		if c.engine != nil {
+			c.engine.bytesIn.Add(int64(n))
+		}
 		if c.sc != nil {
 			c.sc.bytesIn.Add(int64(n))
+			if c.engine != nil {
+				c.engine.bytesIn.Add(int64(n))
+			}
 		}
 	}
 	return n, addr, err
@@ -1586,8 +1599,14 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	n, err := c.PacketConn.WriteTo(p, addr)
 	if n > 0 {
 		c.bytesOut.Add(int64(n))
+		if c.engine != nil {
+			c.engine.bytesOut.Add(int64(n))
+		}
 		if c.sc != nil {
 			c.sc.bytesOut.Add(int64(n))
+			if c.engine != nil {
+				c.engine.bytesOut.Add(int64(n))
+			}
 		}
 	}
 	return n, err
@@ -1596,6 +1615,9 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (c *trackedPacketConn) Close() error {
 	err := c.PacketConn.Close()
 	c.once.Do(func() {
+		if c.release != nil {
+			defer c.release()
+		}
 		if c.unregister != nil {
 			c.unregister()
 		}
@@ -1822,7 +1844,7 @@ func (e *Engine) Snapshot() StatsSnapshot {
 		outbounds = nil
 	}
 	return StatsSnapshot{
-		ActiveConns:     e.activeConns.Load(),
+		ActiveConns: e.activeConns.Load(), BytesIn: e.bytesIn.Load(), BytesOut: e.bytesOut.Load(), DroppedEvents: e.hub.Dropped(),
 		TotalRequests:   e.totalReqs.Load(),
 		BlockedRequests: e.blockedReqs.Load(),
 		ReloadCount:     e.reloadCount.Load(),
@@ -1863,7 +1885,8 @@ func (e *Engine) CaptureByID(id string) (mitm.Exchange, bool) {
 
 // VCRInteractions returns up to limit recorded VCR interactions from the active store.
 func (e *Engine) VCRInteractions(ctx context.Context, limit int) ([]vcr.Interaction, error) {
-	st := e.state.Load()
+	st := e.acquire()
+	defer st.release()
 	if st == nil || st.vcrStore == nil {
 		return nil, nil
 	}
@@ -1896,8 +1919,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, ErrEngineClosed
 	}
 	subj := d.resolveSubject(ctx)
-	conn, _, err := d.engine.dial(ctx, network, addr, subj, "")
-	return conn, err
+	return d.engine.DialTarget(ctx, subj, network, addr)
 }
 
 func (d *Dialer) resolveSubject(ctx context.Context) pipeline.Subject {
@@ -1932,6 +1954,7 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	in := rt.engine.buildRouterInput(req.Context(), subj, "http", "tcp", host, port, req.Method, req.URL.String(), req.URL.Path, req.Header, req.RemoteAddr)
 
 	st, outboundName, dialer, err := rt.engine.resolveOutbound(req.Context(), in)
+	defer st.release()
 	meta := pipeline.RequestMeta{
 		ID:          rt.engine.nextID(),
 		Protocol:    "http",
@@ -1967,6 +1990,9 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
+	if v := st.selection.Load(); v > 0 && st.pools[outboundName] != nil {
+		transportKey += fmt.Sprintf("#%d", v)
+	}
 	baseRT := st.getOrCreateTransport(transportKey, dialer)
 
 	effectiveRT := wrapRoundTripper(st, baseRT)
@@ -1977,8 +2003,15 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := WithContextSubject(req.Context(), subj)
 	ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
 	ctx = vcr.WithSubject(ctx, subj.ID)
-	resp, err := effectiveRT.RoundTrip(req.WithContext(ctx))
-	rt.engine.activeConns.Add(-1)
+	ob := rt.engine.getOutboundCounter(outboundName)
+	ob.requests.Add(1)
+	ob.active.Add(1)
+	var sent atomic.Int64
+	req = req.WithContext(ctx)
+	if req.Body != nil {
+		req.Body = &countBody{ReadCloser: req.Body, add: func(n int64) { sent.Add(n); rt.engine.bytesOut.Add(n) }}
+	}
+	resp, err := effectiveRT.RoundTrip(req)
 
 	ev := pipeline.TrafficEvent{
 		Request:  meta,
@@ -1994,7 +2027,36 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	} else if resp != nil {
 		ev.StatusCode = resp.StatusCode
+		if resp.Body != nil && resp.Body != http.NoBody {
+			st.refs.Add(1)
+			ev.HeaderDuration = ev.Duration
+			ev.State = pipeline.EventStateOpen
+			rt.engine.emit(ev)
+			var received atomic.Int64
+			resp.Body = &countBody{ReadCloser: resp.Body, add: func(n int64) { received.Add(n); rt.engine.bytesIn.Add(n) }, finish: func(end error) {
+				defer st.release()
+				ev.Duration = time.Since(start)
+				ev.BytesIn = received.Load()
+				ev.BytesOut = sent.Load()
+				ev.State = pipeline.EventStateClosed
+				if end != nil && end != io.EOF {
+					ev.Error = end.Error()
+					ob.errors.Add(1)
+				}
+				rt.engine.activeConns.Add(-1)
+				ob.active.Add(-1)
+				rt.engine.emit(ev)
+			}}
+			return resp, nil
+		}
 	}
+	if err != nil {
+		ob.errors.Add(1)
+	}
+	rt.engine.activeConns.Add(-1)
+	ob.active.Add(-1)
+	ev.BytesOut = sent.Load()
+	ev.State = pipeline.EventStateClosed
 	rt.engine.emit(ev)
 	return resp, err
 }
@@ -2016,6 +2078,7 @@ func (e *Engine) dialWithMeta(ctx context.Context, network, addr string, subj pi
 
 	in := e.buildRouterInput(ctx, subj, network, network, host, uint16(portNum), method, "", "", nil, "")
 	st, outboundName, dialer, err := e.resolveOutbound(ctx, in)
+	defer st.release()
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    network,
@@ -2055,7 +2118,7 @@ func (e *Engine) dialWithMeta(ctx context.Context, network, addr string, subj pi
 	if obCounter != nil {
 		obCounter.requests.Add(1)
 		obCounter.active.Add(1)
-		defer obCounter.active.Add(-1)
+
 	}
 	ctx = chaos.WithSubject(chaos.WithOutbound(ctx, outboundName), subj.ID)
 	var conn net.Conn
@@ -2076,6 +2139,7 @@ func (e *Engine) dialWithMeta(ctx context.Context, network, addr string, subj pi
 
 	if err != nil {
 		if obCounter != nil {
+			obCounter.active.Add(-1)
 			obCounter.errors.Add(1)
 		}
 		ev := pipeline.TrafficEvent{
@@ -2104,35 +2168,64 @@ func (e *Engine) dialWithMeta(ctx context.Context, network, addr string, subj pi
 			Duration: time.Since(meta.StartedAt),
 		})
 	}
-	return conn, usedName, targetIP, meta, nil
+	st.refs.Add(1)
+	return &leasedConn{Conn: conn, release: sync.OnceFunc(func() {
+		if obCounter != nil {
+			obCounter.active.Add(-1)
+		}
+		st.release()
+	})}, usedName, targetIP, meta, nil
 }
 
 func (e *Engine) resolveOutbound(ctx context.Context, in router.Input) (*runtimeState, string, transport.Dialer, error) {
-	st := e.state.Load()
+	st := e.acquire()
+	if st == nil {
+		return nil, "", nil, ErrEngineClosed
+	}
+	return e.decide(ctx, st, in, &RouteExplanation{})
+}
+
+func (e *Engine) decide(ctx context.Context, st *runtimeState, in router.Input, exp *RouteExplanation) (*runtimeState, string, transport.Dialer, error) {
+	mode := e.Mode()
+	exp.Mode = mode
+	exp.MatchedRuleIndex = -1
 	if err := st.router.Authorize(in); err != nil {
+		exp.DeniedReason = err.Error()
 		return st, "", nil, err
 	}
-
-	in, _ = attachLazyDestIP(ctx, st, in)
-
-	var outboundName string
-	switch e.Mode() {
+	exp.Allowed = true
+	in, resolvedIP := attachLazyDestIP(ctx, st, in)
+	switch mode {
 	case ModeDirect:
-		outboundName = "direct"
+		exp.TargetOutbound = "direct"
+		exp.MatchedSource = "mode_direct"
 	case ModeGlobal:
-		outboundName = st.cfg.DefaultOutbound
-		if outboundName == "" {
-			outboundName = "direct"
+		target := st.cfg.DefaultOutbound
+		if target == "" {
+			target = "direct"
 		}
+		exp.TargetOutbound = target
+		exp.MatchedSource = "mode_global"
 	default:
-		outboundName, _, _ = st.router.MatchWithDetail(in, st.validOutbounds)
+		out, idx, src := st.router.MatchWithDetail(in, st.validOutbounds)
+		exp.TargetOutbound = out
+		exp.MatchedRuleIndex = idx
+		if idx >= 0 && idx < len(st.ruleGroups) {
+			exp.MatchedRuleGroup = st.ruleGroups[idx]
+		}
+		exp.MatchedSource = src
 	}
 
+	if resolvedIP.IsValid() {
+		exp.DestIP = resolvedIP.String()
+	}
+	outboundName := exp.TargetOutbound
 	if outboundName == "block" {
 		return st, "block", nil, ErrOutboundBlocked
 	}
 	if g, isGraph := st.graphs[outboundName]; isGraph {
 		hops, err := g.Resolve(in, st.validOutbounds)
+		exp.GraphHops = hops
 		if err != nil {
 			return st, outboundName, nil, fmt.Errorf("trectacore: resolve graph %q: %w", outboundName, err)
 		}
@@ -2192,6 +2285,7 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 
 	in := e.buildRouterInput(r.Context(), subj, "connect", "tcp", host, uint16(portNum), http.MethodConnect, target, "", r.Header, r.RemoteAddr)
 	st, outboundName, dialer, err := e.resolveOutbound(r.Context(), in)
+	defer st.release()
 	meta := pipeline.RequestMeta{
 		ID:          e.nextID(),
 		Protocol:    "connect",
@@ -2232,6 +2326,10 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 
 	if st.mitm != nil && !st.mitm.ShouldBypass(host) {
 		e.totalReqs.Add(1)
+		ob := e.getOutboundCounter(outboundName)
+		ob.requests.Add(1)
+		ob.active.Add(1)
+		defer ob.active.Add(-1)
 		e.activeConns.Add(1)
 		defer e.activeConns.Add(-1)
 		if sc := e.getSubjectCounter(meta.Subject.ID); sc != nil {
@@ -2310,6 +2408,10 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 		return
 	}
 
+	ob := e.getOutboundCounter(outboundName)
+	ob.requests.Add(1)
+	ob.active.Add(1)
+	defer ob.active.Add(-1)
 	e.activeConns.Add(1)
 	defer e.activeConns.Add(-1)
 	sc := e.getSubjectCounter(meta.Subject.ID)
@@ -2353,6 +2455,8 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request, subj pipe
 
 	bytesOut, bytesIn := copyBidirectional(tunnelCtx, clientConn, clientReader, upstreamConn, st.cfg.IdleTimeout)
 	bytesOut += preBytesOut
+	e.bytesIn.Add(bytesIn)
+	e.bytesOut.Add(bytesOut)
 	if sc != nil {
 		sc.bytesIn.Add(bytesIn)
 		sc.bytesOut.Add(bytesOut)
@@ -2431,7 +2535,9 @@ func InboundSpec(lcfg ListenerConfig, backend inbound.Backend, guard *ssrf.Guard
 	isPublic := inbound.IsPublicListenerType(lcfg.Type) || (strings.TrimSpace(lcfg.Listen) != "" && inbound.IsPublicListenAddr(lcfg.Listen))
 
 	var tunnels *inbound.TunnelRegistry
-	if tp, ok := backend.(interface{ TunnelRegistry() *inbound.TunnelRegistry }); ok {
+	if tp, ok := backend.(interface {
+		TunnelRegistry() *inbound.TunnelRegistry
+	}); ok {
 		tunnels = tp.TunnelRegistry()
 	}
 
@@ -2767,6 +2873,14 @@ func buildRuntimeState(
 		"direct": {},
 	}
 	var closers []io.Closer
+	built := false
+	defer func() {
+		if !built {
+			for i := len(closers) - 1; i >= 0; i-- {
+				_ = closers[i].Close()
+			}
+		}
+	}()
 
 	// Build concrete outbounds first so chain, pool, and graph outbounds can reference them.
 	for _, ob := range cfg.Outbounds {
@@ -3037,6 +3151,7 @@ func buildRuntimeState(
 		}
 	}
 
+	built = true
 	return &runtimeState{
 		cfg:            cfg,
 		mode:           mode,
@@ -3335,6 +3450,9 @@ func (e *Engine) buildRouterInput(
 	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
 		in.DestIP = ip
 	}
+	if remoteAddr == "" {
+		remoteAddr = pipeline.ClientAddrFromContext(ctx)
+	}
 	if remoteAddr != "" {
 		if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
 			in.ClientIP = ap.Addr()
@@ -3348,6 +3466,9 @@ func (e *Engine) buildRouterInput(
 				}
 			}
 		}
+	}
+	if meta, ok := pipeline.ProcessFromContext(ctx); ok {
+		in.Process = router.ProcessInfo{PID: meta.PID, Name: meta.Name, Path: meta.Path}
 	}
 	return in
 }
@@ -3586,7 +3707,6 @@ func (e *httpStatusError) Error() string   { return e.err.Error() }
 func (e *httpStatusError) Unwrap() error   { return e.err }
 func (e *httpStatusError) HTTPStatus() int { return e.status }
 
-
 func expandPoolMembers(ob OutboundConfig, allOutbounds []OutboundConfig) ([]string, error) {
 	if ob.Pool == nil {
 		return nil, nil
@@ -3681,4 +3801,62 @@ func expandPoolMembers(ob OutboundConfig, allOutbounds []OutboundConfig) ([]stri
 	}
 
 	return members, nil
+}
+
+type leasedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *leasedConn) Close() error { defer c.release(); return c.Conn.Close() }
+func (c *leasedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+type countBody struct {
+	io.ReadCloser
+	add    func(int64)
+	finish func(error)
+	once   sync.Once
+}
+
+func (b *countBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.add(int64(n))
+	if err != nil && b.finish != nil {
+		b.once.Do(func() { b.finish(err) })
+	}
+	return n, err
+}
+func (b *countBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.finish != nil {
+		b.once.Do(func() {
+			if err != nil {
+				b.finish(err)
+			} else {
+				b.finish(io.ErrUnexpectedEOF)
+			}
+		})
+	}
+	return err
+}
+
+// LiveDNSResolver follows reloads, falling back to the system resolver.
+func (e *Engine) LiveDNSResolver() dns.Resolver { return liveResolver{e} }
+
+type liveResolver struct{ engine *Engine }
+
+func (l liveResolver) LookupIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	if r := l.engine.DNSResolver(); r != nil {
+		return r.LookupIP(ctx, network, host)
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, network, host)
+}
+
+func (e *Engine) SubscribeEventsMeasured(ctx context.Context, size int) (<-chan pipeline.TrafficEvent, func() uint64) {
+	return e.hub.SubscribeMeasured(ctx, size)
 }

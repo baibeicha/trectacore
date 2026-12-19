@@ -137,6 +137,7 @@ func (c *PeekConn) UnwrapTCP() (*net.TCPConn, bool) {
 // Mixed is a one-port protocol multiplexer supporting HTTP/1.x, HTTP CONNECT,
 // unencrypted HTTP/2 (H2C), SOCKS4/4a, and SOCKS5 (TCP CONNECT & UDP ASSOCIATE).
 type Mixed struct {
+	sharedTunnels        bool
 	Backend              Backend
 	H2CHandler           http.Handler
 	RequireAuth          bool
@@ -193,7 +194,7 @@ func NewMixedFromSpec(spec Spec) (*Mixed, error) {
 	if tunnels == nil {
 		tunnels = NewTunnelRegistry()
 	}
-	return &Mixed{
+	return &Mixed{sharedTunnels: spec.Tunnels != nil,
 		Backend:              spec.Backend,
 		RequireAuth:          auth.Required(),
 		Auth:                 auth,
@@ -277,13 +278,16 @@ func (m *Mixed) Serve(ln net.Listener) error {
 		return net.ErrClosed
 	}
 
-	baseCtx := m.ensureServer()
-
 	if m.TLSConfig != nil {
 		ln = tls.NewListener(ln, m.TLSConfig.Clone())
 	}
 
 	m.mu.Lock()
+	if m.closed.Load() {
+		m.mu.Unlock()
+		return net.ErrClosed
+	}
+	baseCtx := m.ensureServerLocked()
 	if m.listeners == nil {
 		m.listeners = make(map[net.Listener]struct{})
 	}
@@ -293,7 +297,11 @@ func (m *Mixed) Serve(ln net.Listener) error {
 	defer func() {
 		m.mu.Lock()
 		delete(m.listeners, ln)
+		last := len(m.listeners) == 0 && m.closed.CompareAndSwap(false, true)
 		m.mu.Unlock()
+		if last {
+			_ = m.Shutdown(context.Background())
+		}
 	}()
 
 	for {
@@ -320,6 +328,9 @@ func (m *Mixed) ensureServer() context.Context {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	return m.ensureServerLocked()
+}
+func (m *Mixed) ensureServerLocked() context.Context {
 	if m.baseCtx == nil {
 		m.baseCtx, m.cancel = context.WithCancel(context.Background())
 	}
@@ -373,7 +384,7 @@ func (m *Mixed) Shutdown(ctx context.Context) error {
 	}
 
 	drainErrCh := make(chan error, 1)
-	if tunnels != nil {
+	if !m.sharedTunnels && tunnels != nil {
 		go func() {
 			drainErrCh <- tunnels.Drain(drainCtx)
 		}()

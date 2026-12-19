@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ const (
 func (m *Mixed) serveSOCKS5(ctx context.Context, pc *PeekConn) error {
 	if pc != nil && pc.RemoteAddr() != nil {
 		ctx = pipeline.WithClientAddr(ctx, pc.RemoteAddr().String())
+		ctx = context.WithValue(ctx, http.LocalAddrContextKey, pc.LocalAddr())
 	}
 	subj, err := m.negotiateSOCKS5Auth(pc)
 	if err != nil {

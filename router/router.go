@@ -198,6 +198,7 @@ type compiledPathPat struct {
 }
 
 type compiledRule struct {
+	invalid        bool
 	subjects       []string
 	subjectTags    map[string]string
 	protocols      []string
@@ -355,6 +356,9 @@ func ruleNeedsDestIP(cr *compiledRule, r *RuleSpec) bool {
 func compileRule(r RuleSpec) *compiledRule {
 	if r.compiled != nil {
 		return r.compiled
+	}
+	if r.Validate() != nil {
+		return &compiledRule{invalid: true}
 	}
 	cr := &compiledRule{
 		subjects:       slices.Clone(r.Subjects),
@@ -696,6 +700,9 @@ func (m *matchInput) getQuery() url.Values {
 }
 
 func matchesCompiledRule(rule *compiledRule, in *matchInput) bool {
+	if rule != nil && rule.invalid {
+		return false
+	}
 	if len(rule.subjects) > 0 && !slices.Contains(rule.subjects, in.subjectID) {
 		return false
 	}
@@ -1087,4 +1094,81 @@ func normalizeUpper(in []string) []string {
 		out[i] = strings.ToUpper(strings.TrimSpace(s))
 	}
 	return out
+}
+
+// Validate rejects invalid predicates before any rule can be published.
+func (m RuleSpec) Validate() error {
+	for _, xs := range [][]string{m.Subjects, m.Protocols, m.Networks, m.ExactDomains, m.DomainSuffix, m.DomainKeywords, m.GeoIP, m.GeoSite, m.Methods, m.PathPrefixes, m.ProcessNames, m.ProcessPaths} {
+		for _, x := range xs {
+			if strings.TrimSpace(x) == "" {
+				return fmt.Errorf("empty predicate")
+			}
+		}
+	}
+	for _, xs := range [][]string{m.DomainRegex, m.URLRegex} {
+		for _, x := range xs {
+			if x == "" {
+				return fmt.Errorf("empty regular expression")
+			}
+			if _, err := regexp.Compile(x); err != nil {
+				return err
+			}
+		}
+	}
+	for _, xs := range [][]string{m.ClientCIDRs, m.DestCIDRs} {
+		for _, x := range xs {
+			x = strings.TrimSpace(x)
+			if _, err := netip.ParsePrefix(x); err != nil {
+				if _, e := netip.ParseAddr(x); e != nil {
+					return err
+				}
+			}
+		}
+	}
+	check := func(x string) error {
+		if strings.HasPrefix(x, "~") {
+			if len(x) == 1 {
+				return fmt.Errorf("empty pattern")
+			}
+			_, err := regexp.Compile(x[1:])
+			return err
+		}
+		return nil
+	}
+	for _, pairs := range []map[string]string{m.Headers, m.QueryParams} {
+		for k, v := range pairs {
+			if k == "" {
+				return fmt.Errorf("empty predicate key")
+			}
+			if err := check(v); err != nil {
+				return err
+			}
+		}
+	}
+	for _, v := range m.ProcessPaths {
+		if err := check(v); err != nil {
+			return err
+		}
+	}
+	for _, p := range m.Ports {
+		if p == 0 {
+			return fmt.Errorf("invalid port")
+		}
+	}
+	for _, p := range m.PortRanges {
+		if p.Min == 0 || p.Max < p.Min {
+			return fmt.Errorf("invalid port range")
+		}
+	}
+	for _, xs := range [][]RuleSpec{m.AllOf, m.AnyOf} {
+		for _, child := range xs {
+			if err := child.Validate(); err != nil {
+				return err
+			}
+		}
+	}
+	if m.Not != nil {
+		return m.Not.Validate()
+	}
+	return nil
 }
