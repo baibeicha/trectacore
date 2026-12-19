@@ -156,7 +156,7 @@ func (s *MemoryStore) Save(ctx context.Context, item Interaction) error {
 	}
 
 	s.mu.Lock()
-	s.items = append(s.items, cloneInteraction(item))
+	s.items = trimHistory(append(s.items, cloneInteraction(item)))
 	s.mu.Unlock()
 	return nil
 }
@@ -268,7 +268,7 @@ func (s *JSONFileStore) Save(ctx context.Context, item Interaction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	nextItems := append(slices.Clone(s.items), cloneInteraction(item))
+	nextItems := trimHistory(append(slices.Clone(s.items), cloneInteraction(item)))
 	if err := s.writeAtomicLocked(nextItems); err != nil {
 		return err
 	}
@@ -407,7 +407,13 @@ func (rt *vcrRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 		return rt.next.RoundTrip(req)
 	}
 
+	if rt.mode == ModeRecord {
+		return rt.recordAndSave(req, nil, SubjectFromContext(req.Context()))
+	}
 	reqBody, err := readAndRestoreReqBody(req)
+	if errors.Is(err, errCaptureLimit) && rt.mode == ModeAuto {
+		return rt.next.RoundTrip(req)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("vcr: read request body: %w", err)
 	}
@@ -449,17 +455,21 @@ func (rt *vcrRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func (rt *vcrRoundTripper) recordAndSave(req *http.Request, reqBody []byte, subject string) (*http.Response, error) {
 	start := time.Now()
+	var upload *captureBody
+	if rt.mode == ModeRecord && req.Body != nil && req.Body != http.NoBody {
+		upload = &captureBody{ReadCloser: req.Body, length: req.ContentLength}
+		req = req.Clone(req.Context())
+		req.Body = upload
+	}
 	resp, err := rt.next.RoundTrip(req)
 	latency := time.Since(start)
 	if err != nil {
 		return nil, err
 	}
 
-	respBody, err := readAndRestoreRespBody(resp)
-	if err != nil {
-		return nil, fmt.Errorf("vcr: read response body: %w", err)
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return resp, nil
 	}
-
 	item := Interaction{
 		ID:          newID(),
 		Method:      strings.ToUpper(req.Method),
@@ -471,22 +481,98 @@ func (rt *vcrRoundTripper) recordAndSave(req *http.Request, reqBody []byte, subj
 		ReqBody:     slices.Clone(reqBody),
 		StatusCode:  resp.StatusCode,
 		RespHeaders: cloneHeaders(resp.Header),
-		RespBody:    slices.Clone(respBody),
-		Latency:     latency,
-		RecordedAt:  time.Now().UTC(),
+
+		Latency:    latency,
+		RecordedAt: time.Now().UTC(),
 	}
 
-	if saveErr := rt.store.Save(req.Context(), item); saveErr != nil {
-		return nil, fmt.Errorf("vcr: save interaction: %w", saveErr)
+	save := func(body []byte) error {
+		if upload != nil {
+			upload.mu.Lock()
+			defer upload.mu.Unlock()
+			if !upload.complete || upload.overflow {
+				return nil
+			}
+			item.ReqBody = upload.data
+		}
+		item.RespBody = body
+		if err := rt.store.Save(req.Context(), item); err != nil {
+			return fmt.Errorf("vcr: save interaction: %w", err)
+		}
+		return nil
 	}
+	if resp.Body == nil || resp.Body == http.NoBody {
+		return resp, save(nil)
+	}
+	resp.Body = &captureBody{ReadCloser: resp.Body, length: resp.ContentLength, save: save}
 	return resp, nil
+}
+
+const captureLimit = 1 << 20
+
+var errCaptureLimit = errors.New("vcr: request exceeds capture limit")
+
+// Incomplete and oversized streams are passed through but never replayed.
+type captureBody struct {
+	io.ReadCloser
+	mu                 sync.Mutex
+	length             int64
+	data               []byte
+	overflow, complete bool
+	save               func([]byte) error
+}
+
+func (c *captureBody) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.overflow && !c.complete {
+		if len(c.data)+n > captureLimit {
+			c.overflow = true
+			c.data = nil
+			return n, err
+		}
+		c.data = append(c.data, p[:n]...)
+		if err == io.EOF || (c.save == nil && c.length > 0 && int64(len(c.data)) == c.length && err == nil) {
+			c.complete = c.length <= 0 || int64(len(c.data)) == c.length
+			if c.complete && c.save != nil {
+				if e := c.save(c.data); e != nil {
+					return n, e
+				}
+			}
+		} else if err != nil {
+			c.overflow = true
+		}
+	}
+	return n, err
+}
+
+func trimHistory(items []Interaction) []Interaction {
+	budget := 32 << 20
+	for i := len(items) - 1; i >= 0; i-- {
+		budget -= len(items[i].ReqBody) + len(items[i].RespBody)
+		if budget < 0 || len(items)-i > 1024 {
+			clear(items[:i+1])
+			return items[i+1:]
+		}
+	}
+	return items
+}
+
+type restoredBody struct {
+	io.Reader
+	io.Closer
 }
 
 func readAndRestoreReqBody(req *http.Request) ([]byte, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return nil, nil
 	}
-	data, err := io.ReadAll(req.Body)
+	data, err := io.ReadAll(io.LimitReader(req.Body, captureLimit+1))
+	if len(data) > captureLimit {
+		req.Body = restoredBody{io.MultiReader(bytes.NewReader(data), req.Body), req.Body}
+		return nil, errCaptureLimit
+	}
 	_ = req.Body.Close()
 	if err != nil {
 		return nil, err
@@ -495,20 +581,6 @@ func readAndRestoreReqBody(req *http.Request) ([]byte, error) {
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-	return data, nil
-}
-
-func readAndRestoreRespBody(resp *http.Response) ([]byte, error) {
-	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
-		return nil, nil
-	}
-	data, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(data))
-	resp.ContentLength = int64(len(data))
 	return data, nil
 }
 

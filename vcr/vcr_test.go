@@ -320,3 +320,35 @@ func TestExportCURLAndHAR(t *testing.T) {
 		t.Fatalf("unexpected HAR response content: %+v", e.Response.Content)
 	}
 }
+
+func TestStreamingRecord(t *testing.T) {
+	for _, mime := range []string{"text/event-stream", "text/plain"} {
+		t.Run(mime, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", mime)
+				io.WriteString(w, "start")
+				w.(http.Flusher).Flush()
+				<-release
+				io.WriteString(w, "done")
+			}))
+			defer srv.Close()
+			defer close(release)
+			store := NewMemoryStore()
+			client := http.Client{Transport: RoundTripper(ModeRecord, store, nil), Timeout: time.Second}
+			resp, err := client.Get(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 5)
+			if _, err = io.ReadFull(resp.Body, buf); err != nil || string(buf) != "start" {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			items, _ := store.List(context.Background(), 0)
+			if len(items) != 0 {
+				t.Fatal("partial response recorded")
+			}
+		})
+	}
+}
