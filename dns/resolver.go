@@ -5,6 +5,7 @@ package dns
 
 import (
 	"bytes"
+	"container/heap"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -94,6 +95,7 @@ type normalizedRule struct {
 }
 
 type cacheEntry struct {
+	index     int
 	key       string
 	addrs     []netip.Addr
 	expiresAt time.Time
@@ -136,6 +138,7 @@ type SplitResolver struct {
 	now                 func() time.Time
 	onResolvedIP        func(domain string, ip netip.Addr) error
 
+	expiry  expiryHeap
 	cacheMu sync.RWMutex
 	cache   map[string]*list.Element
 	lru     *list.List
@@ -404,6 +407,7 @@ func (r *SplitResolver) getCached(key string) ([]netip.Addr, error, bool) {
 	}
 	entry := elem.Value.(*cacheEntry)
 	if !now.Before(entry.expiresAt) {
+		heap.Remove(&r.expiry, entry.index)
 		r.lru.Remove(elem)
 		delete(r.cache, key)
 		return nil, nil, false
@@ -447,34 +451,43 @@ func (r *SplitResolver) putCacheEntry(key string, entry *cacheEntry) {
 	defer r.cacheMu.Unlock()
 
 	if elem, ok := r.cache[key]; ok {
+		entry.index = elem.Value.(*cacheEntry).index
+		r.expiry[entry.index] = entry
+		heap.Fix(&r.expiry, entry.index)
 		elem.Value = entry
 		r.lru.MoveToFront(elem)
 		return
 	}
 
+	heap.Push(&r.expiry, entry)
 	elem := r.lru.PushFront(entry)
 	r.cache[key] = elem
 
 	if r.lru.Len() > r.maxCacheEntries {
-		// Evict expired entries first, then LRU tail.
-		for cur := r.lru.Back(); cur != nil && r.lru.Len() > r.maxCacheEntries; {
-			prev := cur.Prev()
-			ce := cur.Value.(*cacheEntry)
-			if !now.Before(ce.expiresAt) {
-				r.lru.Remove(cur)
-				delete(r.cache, ce.key)
-			}
-			cur = prev
+		// Prefer an expired entry even when it was recently accessed.
+		victim := r.expiry[0]
+		if now.Before(victim.expiresAt) {
+			victim = r.lru.Back().Value.(*cacheEntry)
 		}
-		for r.lru.Len() > r.maxCacheEntries {
-			back := r.lru.Back()
-			if back == nil {
-				break
-			}
-			ce := r.lru.Remove(back).(*cacheEntry)
-			delete(r.cache, ce.key)
-		}
+		heap.Remove(&r.expiry, victim.index)
+		r.lru.Remove(r.cache[victim.key])
+		delete(r.cache, victim.key)
 	}
+}
+
+type expiryHeap []*cacheEntry
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].expiresAt.Before(h[j].expiresAt) }
+func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
+func (h *expiryHeap) Push(v any)        { e := v.(*cacheEntry); e.index = len(*h); *h = append(*h, e) }
+func (h *expiryHeap) Pop() any {
+	a := *h
+	i := len(a) - 1
+	v := a[i]
+	a[i] = nil
+	*h = a[:i]
+	return v
 }
 
 func (r *SplitResolver) selectUpstreams(host string) []string {
@@ -499,8 +512,14 @@ func (r *SplitResolver) resolveWithUpstreams(ctx context.Context, network, host 
 		return lookupResult{}, ErrNoUpstreams
 	}
 	var lastErr error
-	for _, up := range upstreams {
-		lr, err := r.queryUpstream(ctx, network, host, up)
+	for i, up := range upstreams {
+		budget := r.queryTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = time.Until(deadline) / time.Duration(len(upstreams)-i)
+		}
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		lr, err := r.queryUpstream(attempt, network, host, up)
+		cancel()
 		if err == nil && len(lr.addrs) > 0 {
 			return lr, nil
 		}
@@ -624,6 +643,9 @@ func (r *SplitResolver) querySingleType(ctx context.Context, host string, qtype 
 	case "udp":
 		addr := ensurePort(u.Host, "53")
 		resp, err = r.exchangeUDP(qctx, addr, query)
+		if err == nil && len(resp) >= 12 && binary.BigEndian.Uint16(resp) == id && resp[2]&2 != 0 {
+			resp, err = r.exchangeTCP(qctx, addr, query)
+		}
 	case "tcp":
 		addr := ensurePort(u.Host, "53")
 		resp, err = r.exchangeTCP(qctx, addr, query)

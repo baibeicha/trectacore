@@ -811,3 +811,36 @@ func TestSplitResolverDoHBlocksRedirects(t *testing.T) {
 		t.Fatalf("expected 0 hits on redirect target, got %d", targetHits.Load())
 	}
 }
+
+func TestReviewFallbackAndTruncation(t *testing.T) {
+	answer := func(q []byte) []byte {
+		return buildTestDNSResponse(q, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, 60, 0, true)
+	}
+	tcp := startMockTCPDNS(t, answer)
+	pc, err := net.ListenPacket("udp", tcp[len("tcp://"):])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		n, a, err := pc.ReadFrom(buf)
+		if err == nil {
+			buf[2] |= 0x82
+			pc.WriteTo(buf[:n], a)
+		}
+	}()
+	slow, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	r, err := NewSplitResolver(Config{QueryTimeout: time.Second, DefaultUpstreams: []string{"udp://" + slow.LocalAddr().String(), "udp://" + pc.LocalAddr().String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ips, err := r.LookupIP(context.Background(), "ip4", "demo.invalid")
+	if err != nil || len(ips) != 1 {
+		t.Fatal(ips, err)
+	}
+}
