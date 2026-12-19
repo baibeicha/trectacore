@@ -115,24 +115,26 @@ const (
 
 // TrafficEvent captures the state or final outcome of a proxied request or connection.
 type TrafficEvent struct {
-	Request       RequestMeta   `json:"request"`
-	Outbound      string        `json:"outbound"`
-	TargetIP      string        `json:"target_ip,omitempty"`
-	StatusCode    int           `json:"status_code,omitempty"`
-	Duration      time.Duration `json:"duration"`
-	BytesIn       int64         `json:"bytes_in"`
-	BytesOut      int64         `json:"bytes_out"`
-	Error         string        `json:"error,omitempty"`
-	BlockedReason string        `json:"blocked_reason,omitempty"`
-	State         string        `json:"state,omitempty"`
+	HeaderDuration time.Duration `json:"header_duration,omitempty"`
+	Request        RequestMeta   `json:"request"`
+	Outbound       string        `json:"outbound"`
+	TargetIP       string        `json:"target_ip,omitempty"`
+	StatusCode     int           `json:"status_code,omitempty"`
+	Duration       time.Duration `json:"duration"`
+	BytesIn        int64         `json:"bytes_in"`
+	BytesOut       int64         `json:"bytes_out"`
+	Error          string        `json:"error,omitempty"`
+	BlockedReason  string        `json:"blocked_reason,omitempty"`
+	State          string        `json:"state,omitempty"`
 }
 
 // RingBuffer stores the most recent TrafficEvents in memory with fixed capacity.
 type RingBuffer struct {
-	mu   sync.RWMutex
-	buf  []TrafficEvent
-	head int
-	full bool
+	positions map[string]int
+	mu        sync.RWMutex
+	buf       []TrafficEvent
+	head      int
+	full      bool
 }
 
 // NewRingBuffer creates a RingBuffer holding up to capacity events.
@@ -142,7 +144,7 @@ func NewRingBuffer(capacity int) *RingBuffer {
 		return &RingBuffer{}
 	}
 	return &RingBuffer{
-		buf: make([]TrafficEvent, capacity),
+		buf: make([]TrafficEvent, capacity), positions: make(map[string]int),
 	}
 }
 
@@ -150,25 +152,26 @@ func NewRingBuffer(capacity int) *RingBuffer {
 // when Request.ID matches (e.g., transitioning "open" -> "closed"), or overwriting the
 // oldest entry when full.
 func (rb *RingBuffer) Push(ev TrafficEvent) {
-	if rb == nil || len(rb.buf) == 0 {
+	if rb == nil {
 		return
 	}
 	ev.Request.Subject = cloneSubject(ev.Request.Subject)
 
 	rb.mu.Lock()
+	if len(rb.buf) == 0 {
+		rb.mu.Unlock()
+		return
+	}
+	if id := ev.Request.ID; id != "" {
+		if pos, ok := rb.positions[id]; ok {
+			rb.buf[pos] = ev
+			rb.mu.Unlock()
+			return
+		}
+	}
+	delete(rb.positions, rb.buf[rb.head].Request.ID)
 	if ev.Request.ID != "" {
-		total := rb.head
-		if rb.full {
-			total = len(rb.buf)
-		}
-		for i := 0; i < total; i++ {
-			idx := (rb.head - 1 - i + len(rb.buf)) % len(rb.buf)
-			if rb.buf[idx].Request.ID == ev.Request.ID {
-				rb.buf[idx] = ev
-				rb.mu.Unlock()
-				return
-			}
-		}
+		rb.positions[ev.Request.ID] = rb.head
 	}
 	rb.buf[rb.head] = ev
 	rb.head = (rb.head + 1) % len(rb.buf)
@@ -181,7 +184,7 @@ func (rb *RingBuffer) Push(ev TrafficEvent) {
 // List returns up to limit events in chronological order (oldest first).
 // If limit <= 0, all stored events are returned.
 func (rb *RingBuffer) List(limit int) []TrafficEvent {
-	if rb == nil || len(rb.buf) == 0 {
+	if rb == nil {
 		return nil
 	}
 	rb.mu.RLock()
@@ -205,13 +208,14 @@ func (rb *RingBuffer) List(limit int) []TrafficEvent {
 	for i := range total {
 		idx := (start + i) % len(rb.buf)
 		out[i] = rb.buf[idx]
+		out[i].Request.Subject = cloneSubject(out[i].Request.Subject)
 	}
 	return out
 }
 
 // Len returns the number of events currently stored.
 func (rb *RingBuffer) Len() int {
-	if rb == nil || len(rb.buf) == 0 {
+	if rb == nil {
 		return 0
 	}
 	rb.mu.RLock()
@@ -231,6 +235,8 @@ func cloneSubject(s Subject) Subject {
 
 // EventHub broadcasts TrafficEvents to live subscribers without blocking callers.
 type EventHub struct {
+	losses  map[uint64]*atomic.Uint64
+	done    chan struct{}
 	mu      sync.RWMutex
 	nextID  uint64
 	subs    map[uint64]chan TrafficEvent
@@ -240,44 +246,56 @@ type EventHub struct {
 
 // NewEventHub initializes a broadcast hub for live TrafficEvent streams.
 func NewEventHub() *EventHub {
-	return &EventHub{
-		subs: make(map[uint64]chan TrafficEvent),
+	return &EventHub{losses: make(map[uint64]*atomic.Uint64),
+		done: make(chan struct{}), subs: make(map[uint64]chan TrafficEvent),
 	}
 }
 
 // Subscribe returns a buffered channel receiving future TrafficEvents until ctx is canceled.
 func (h *EventHub) Subscribe(ctx context.Context, bufSize int) <-chan TrafficEvent {
+	ch, _ := h.SubscribeMeasured(ctx, bufSize)
+	return ch
+}
+
+func (h *EventHub) SubscribeMeasured(ctx context.Context, bufSize int) (<-chan TrafficEvent, func() uint64) {
+	dropped := new(atomic.Uint64)
 	if bufSize <= 0 {
 		bufSize = 64
 	}
 	ch := make(chan TrafficEvent, bufSize)
 	if h == nil || h.closed.Load() {
 		close(ch)
-		return ch
+		return ch, dropped.Load
 	}
 
 	h.mu.Lock()
 	if h.closed.Load() {
 		h.mu.Unlock()
 		close(ch)
-		return ch
+		return ch, dropped.Load
 	}
 	h.nextID++
 	id := h.nextID
 	h.subs[id] = ch
+	h.losses[id] = dropped
 	h.mu.Unlock()
 
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-h.done:
+			return
+		}
 		h.mu.Lock()
 		if sub, ok := h.subs[id]; ok {
 			delete(h.subs, id)
+			delete(h.losses, id)
 			close(sub)
 		}
 		h.mu.Unlock()
 	}()
 
-	return ch
+	return ch, dropped.Load
 }
 
 // Publish sends ev to all active subscribers, dropping for slow consumers so data paths never stall.
@@ -287,13 +305,14 @@ func (h *EventHub) Publish(ev TrafficEvent) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for _, ch := range h.subs {
+	for id, ch := range h.subs {
 		evCopy := ev
 		evCopy.Request.Subject = cloneSubject(ev.Request.Subject)
 		select {
 		case ch <- evCopy:
 		default:
 			h.dropped.Add(1)
+			h.losses[id].Add(1)
 		}
 	}
 }
@@ -313,9 +332,46 @@ func (h *EventHub) Close() {
 		return
 	}
 	h.mu.Lock()
+	close(h.done)
 	for id, ch := range h.subs {
 		delete(h.subs, id)
+		delete(h.losses, id)
 		close(ch)
 	}
 	h.mu.Unlock()
+}
+
+// Resize preserves the newest events and rebuilds their position index.
+func (rb *RingBuffer) Resize(capacity int) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if len(rb.buf) == capacity {
+		return
+	}
+	next := NewRingBuffer(capacity)
+	total := rb.head
+	if rb.full {
+		total = len(rb.buf)
+	}
+	for i := min(total, capacity); i > 0; i-- {
+		next.Push(rb.buf[(rb.head-i+len(rb.buf))%len(rb.buf)])
+	}
+	rb.buf, rb.positions, rb.head, rb.full = next.buf, next.positions, next.head, next.full
+}
+
+type processKey struct{}
+type Process struct {
+	PID        uint32
+	Name, Path string
+}
+
+func WithProcess(ctx context.Context, p Process) context.Context {
+	return context.WithValue(ctx, processKey{}, p)
+}
+func ProcessFromContext(ctx context.Context) (Process, bool) {
+	if ctx == nil {
+		return Process{}, false
+	}
+	p, ok := ctx.Value(processKey{}).(Process)
+	return p, ok
 }

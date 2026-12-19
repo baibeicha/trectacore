@@ -151,3 +151,29 @@ func TestEventHubDroppedAndConcurrentTagSafety(t *testing.T) {
 	tags["publisher"] = "mutated"
 	wg.Wait()
 }
+
+func TestReviewResizeAndSubscriber(t *testing.T) {
+	rb := NewRingBuffer(2)
+	for _, id := range []string{"1", "2", "3", "1"} {
+		rb.Push(TrafficEvent{Request: RequestMeta{ID: id, Subject: Subject{Tags: map[string]string{"x": "ok"}}}})
+	}
+	rb.Resize(1)
+	rb.Resize(4)
+	items := rb.List(0)
+	if len(items) != 1 || items[0].Request.ID != "1" {
+		t.Fatal(items)
+	}
+	items[0].Request.Subject.Tags["x"] = "changed"
+	if rb.List(1)[0].Request.Subject.Tags["x"] != "ok" {
+		t.Fatal("shared tags")
+	}
+	h := NewEventHub()
+	ch, dropped := h.SubscribeMeasured(context.Background(), 1)
+	h.Publish(items[0])
+	h.Publish(items[0])
+	h.Close()
+	<-ch
+	if _, ok := <-ch; ok || dropped() != 1 {
+		t.Fatal("loss or close")
+	}
+}
