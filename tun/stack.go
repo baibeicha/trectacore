@@ -75,28 +75,30 @@ type TargetPacketBackend interface {
 
 // StackConfig configures a gVisor-backed TUN network stack.
 type StackConfig struct {
-	LinkEndpoint stack.LinkEndpoint
-	Backend      Backend
-	FakeIP       *FakeIPPool
-	DNSFallback  dns.Resolver
-	Subject      pipeline.Subject
-	DialTimeout  time.Duration
-	UDPTimeout   time.Duration
-	SelfPID      uint32
+	LinkEndpoint  stack.LinkEndpoint
+	Backend       Backend
+	FakeIP        *FakeIPPool
+	DNSFallback   dns.Resolver
+	Subject       pipeline.Subject
+	DialTimeout   time.Duration
+	UDPTimeout    time.Duration
+	SelfPID       uint32
+	ProcessLookup func(netip.AddrPort, netip.AddrPort, string) (process.Info, bool)
 }
 
 // Stack wraps a gVisor netstack attached to a stack.LinkEndpoint, intercepting
 // DNS queries via FakeIPPool and forwarding TCP/UDP traffic to Backend.
 type Stack struct {
-	netstack    *stack.Stack
-	linkEP      stack.LinkEndpoint
-	backend     Backend
-	fakeIP      *FakeIPPool
-	dnsFallback dns.Resolver
-	subject     pipeline.Subject
-	dialTimeout time.Duration
-	udpTimeout  time.Duration
-	selfPID     uint32
+	netstack      *stack.Stack
+	linkEP        stack.LinkEndpoint
+	backend       Backend
+	fakeIP        *FakeIPPool
+	dnsFallback   dns.Resolver
+	subject       pipeline.Subject
+	dialTimeout   time.Duration
+	udpTimeout    time.Duration
+	selfPID       uint32
+	processLookup func(netip.AddrPort, netip.AddrPort, string) (process.Info, bool)
 
 	udpActive atomic.Int32
 	ctx       context.Context
@@ -154,17 +156,18 @@ func NewStack(cfg StackConfig) (*Stack, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Stack{
-		netstack:    ns,
-		linkEP:      cfg.LinkEndpoint,
-		backend:     cfg.Backend,
-		fakeIP:      cfg.FakeIP,
-		dnsFallback: cfg.DNSFallback,
-		subject:     cfg.Subject,
-		dialTimeout: dialTimeout,
-		udpTimeout:  udpTimeout,
-		selfPID:     cfg.SelfPID,
-		ctx:         ctx,
-		cancel:      cancel,
+		netstack:      ns,
+		linkEP:        cfg.LinkEndpoint,
+		backend:       cfg.Backend,
+		fakeIP:        cfg.FakeIP,
+		dnsFallback:   cfg.DNSFallback,
+		subject:       cfg.Subject,
+		dialTimeout:   dialTimeout,
+		udpTimeout:    udpTimeout,
+		selfPID:       cfg.SelfPID,
+		processLookup: cfg.ProcessLookup,
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 
 	tcpFwd := tcp.NewForwarder(ns, 0, defaultTCPMaxInFlight, s.handleTCP)
@@ -194,8 +197,9 @@ func (s *Stack) Shutdown() error {
 
 func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 	id := req.ID()
+	flowCtx, self := s.flowContext(id, "tcp")
 	dstIP := tcpipAddrToNetip(id.LocalAddress)
-	if isNonRoutableDst(dstIP) || s.isSelfPacket(id, "tcp") {
+	if isNonRoutableDst(dstIP) || self {
 		req.Complete(true)
 		return
 	}
@@ -224,7 +228,7 @@ func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 	go func() {
 		defer s.wg.Done()
 
-		dialCtx, cancel := context.WithTimeout(s.ctx, s.dialTimeout)
+		dialCtx, cancel := context.WithTimeout(flowCtx, s.dialTimeout)
 		remoteConn, err := s.backend.DialTarget(dialCtx, s.subject, "tcp", targetAddr)
 		cancel()
 		if err != nil {
@@ -248,8 +252,9 @@ func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 
 func (s *Stack) handleUDP(req *udp.ForwarderRequest) bool {
 	id := req.ID()
+	flowCtx, self := s.flowContext(id, "udp")
 	rawDst := tcpipAddrToNetip(id.LocalAddress)
-	if isNonRoutableDst(rawDst) || s.isSelfPacket(id, "udp") {
+	if isNonRoutableDst(rawDst) || self {
 		return false
 	}
 
@@ -290,7 +295,7 @@ func (s *Stack) handleUDP(req *udp.ForwarderRequest) bool {
 		defer s.wg.Done()
 		defer s.udpActive.Add(-1)
 		defer localConn.Close()
-		s.relayUDP(localConn, targetAddr, dstStr)
+		s.relayUDP(flowCtx, localConn, targetAddr, dstStr)
 	}()
 	return true
 }
@@ -356,8 +361,8 @@ func (s *Stack) handleDNSTCP(conn *gonet.TCPConn) {
 	}
 }
 
-func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr, dialTarget string) {
-	dialCtx, cancel := context.WithTimeout(s.ctx, s.dialTimeout)
+func (s *Stack) relayUDP(flowCtx context.Context, localConn *gonet.UDPConn, targetAddr net.Addr, dialTarget string) {
+	dialCtx, cancel := context.WithTimeout(flowCtx, s.dialTimeout)
 	var remoteConn net.PacketConn
 	var err error
 	if tb, ok := s.backend.(TargetPacketBackend); ok {
@@ -381,6 +386,8 @@ func (s *Stack) relayUDP(localConn *gonet.UDPConn, targetAddr net.Addr, dialTarg
 		})
 	}
 
+	stopOnCancel := context.AfterFunc(s.ctx, stop)
+	defer stopOnCancel()
 	// Local -> Remote
 	go func() {
 		defer stop()
@@ -449,22 +456,19 @@ func isNonRoutableDst(ip netip.Addr) bool {
 	return false
 }
 
-func (s *Stack) isSelfPacket(id stack.TransportEndpointID, network string) bool {
-	if s.selfPID == 0 {
-		return false
+func (s *Stack) flowContext(id stack.TransportEndpointID, network string) (context.Context, bool) {
+	src := netip.AddrPortFrom(tcpipAddrToNetip(id.RemoteAddress), id.RemotePort)
+	dst := netip.AddrPortFrom(tcpipAddrToNetip(id.LocalAddress), id.LocalPort)
+	ctx := pipeline.WithClientAddr(s.ctx, src.String())
+	lookup := s.processLookup
+	if lookup == nil {
+		lookup = process.LookupByConn
 	}
-	srcIP := tcpipAddrToNetip(id.RemoteAddress)
-	dstIP := tcpipAddrToNetip(id.LocalAddress)
-	if !srcIP.IsValid() || id.RemotePort == 0 {
-		return false
+	info, ok := lookup(src, dst, network)
+	if ok {
+		ctx = pipeline.WithProcess(ctx, pipeline.Process(info))
 	}
-	srcAP := netip.AddrPortFrom(srcIP, id.RemotePort)
-	var dstAP netip.AddrPort
-	if dstIP.IsValid() && id.LocalPort != 0 {
-		dstAP = netip.AddrPortFrom(dstIP, id.LocalPort)
-	}
-	info, ok := process.LookupByConn(srcAP, dstAP, network)
-	return ok && info.PID == s.selfPID
+	return ctx, ok && s.selfPID != 0 && info.PID == s.selfPID
 }
 
 func (s *Stack) resolveHost(addr tcpip.Address) (string, netip.Addr) {

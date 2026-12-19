@@ -15,6 +15,9 @@ import (
 
 	"github.com/baibeicha/trectacore/dns"
 	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/pool"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/transport"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -146,7 +149,11 @@ func TestFakeIPPoolAllocationAndLRU(t *testing.T) {
 		t.Fatalf("expected LookupDomain(ip1) to succeed")
 	}
 
-	// Allocating a 3rd domain with capacity=2 must evict two.example and reuse ip2.
+	if _, err := pool.Allocate("three.example"); err == nil {
+		t.Fatal("reused live binding")
+	}
+	now := time.Now().Add(2 * time.Minute)
+	pool.now = func() time.Time { return now }
 	ip3, err := pool.Allocate("three.example")
 	if err != nil {
 		t.Fatalf("Allocate three.example: %v", err)
@@ -254,7 +261,10 @@ func TestStackDNSAndTCPFakeIPRelay(t *testing.T) {
 	}
 
 	backend := &mockBackend{
-		dialTarget: func(_ context.Context, _ pipeline.Subject, network, addr string) (net.Conn, error) {
+		dialTarget: func(ctx context.Context, _ pipeline.Subject, network, addr string) (net.Conn, error) {
+			if proc, ok := pipeline.ProcessFromContext(ctx); !ok || proc.PID != 12 {
+				t.Error("missing TCP process", proc)
+			}
 			c1, c2 := net.Pipe()
 			go func() {
 				defer c2.Close()
@@ -276,7 +286,7 @@ func TestStackDNSAndTCPFakeIPRelay(t *testing.T) {
 		LinkEndpoint: ep,
 		Backend:      backend,
 		FakeIP:       pool,
-		Subject:      pipeline.Subject{ID: "tun-test"},
+		Subject:      pipeline.Subject{ID: "tun-test"}, ProcessLookup: reviewProcess,
 	})
 	if err != nil {
 		t.Fatalf("NewStack: %v", err)
@@ -578,5 +588,80 @@ func TestNewRunnerFromFDValidationAndCloseSafety(t *testing.T) {
 
 	if err := r.Start(context.Background()); err == nil {
 		t.Fatal("expected Start after Close to fail")
+	}
+}
+
+func reviewProcess(netip.AddrPort, netip.AddrPort, string) (process.Info, bool) {
+	return process.Info{Name: "example.exe", PID: 12}, true
+}
+
+type reviewUDPBackend struct {
+	*mockBackend
+	dial transport.PacketDialer
+}
+
+func (b reviewUDPBackend) DialTargetPacket(ctx context.Context, _ pipeline.Subject, addr string) (net.PacketConn, error) {
+	if proc, ok := pipeline.ProcessFromContext(ctx); !ok || proc.PID != 12 {
+		return nil, errors.New("missing UDP process")
+	}
+	return b.dial.DialPacket(ctx, addr)
+}
+
+func TestFakeIPLoopbackRoundtrip(t *testing.T) {
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	direct, err := transport.NewDirectDialer(transport.Spec{Resolver: &stubResolver{records: map[string][]netip.Addr{"demo.invalid": {netip.MustParseAddr("127.0.0.1")}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := pool.New([]pool.MemberSpec{{Name: "d", Dialer: direct}}, pool.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, err := NewFakeIPPool(FakeIPConfig{Prefix: netip.MustParsePrefix("198.18.0.0/15")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := fake.Allocate("demo.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, d := range []transport.PacketDialer{direct, p} {
+		ep := channel.New(16, 1500, "")
+		defer ep.Close()
+		st, err := NewStack(StackConfig{LinkEndpoint: ep, Backend: reviewUDPBackend{&mockBackend{}, d}, FakeIP: fake, ProcessLookup: reviewProcess, UDPTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		raw := buildRawIPv4UDPPacket(netip.MustParseAddr("198.18.0.11"), dst, uint16(51000+i), uint16(peer.LocalAddr().(*net.UDPAddr).Port), []byte("ping"))
+		pb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+		ep.InjectInbound(ipv4.ProtocolNumber, pb)
+		pb.DecRef()
+		peer.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		n, src, err := peer.ReadFromUDP(buf)
+		if err != nil || string(buf[:n]) != "ping" {
+			t.Fatal(i, err)
+		}
+		if _, err = peer.WriteToUDP([]byte("pong"), src); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out := ep.ReadContext(ctx)
+		cancel()
+		if out == nil {
+			t.Fatal("missing reply")
+		}
+		view := out.ToView()
+		ok := bytes.HasSuffix(view.AsSlice(), []byte("pong"))
+		view.Release()
+		out.DecRef()
+		if !ok {
+			t.Fatal("wrong response")
+		}
 	}
 }

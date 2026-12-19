@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/baibeicha/trectacore/dns"
 )
@@ -55,13 +56,15 @@ type FakeIPConfig struct {
 }
 
 type fakeIPEntry struct {
-	domain string
-	ip     netip.Addr
+	expires time.Time
+	domain  string
+	ip      netip.Addr
 }
 
 // FakeIPPool is a thread-safe bidirectional LRU allocator mapping domains to
 // synthetic IPv4 addresses and back.
 type FakeIPPool struct {
+	now           func() time.Time
 	prefix        netip.Prefix
 	baseAddr      uint32
 	minOffset     uint32
@@ -138,7 +141,7 @@ func NewFakeIPPool(cfg FakeIPConfig) (*FakeIPPool, error) {
 		}
 	}
 
-	return &FakeIPPool{
+	return &FakeIPPool{now: time.Now,
 		prefix:        prefix,
 		baseAddr:      baseAddr,
 		minOffset:     minOffset,
@@ -183,7 +186,7 @@ func (p *FakeIPPool) LookupDomain(ip netip.Addr) (string, bool) {
 }
 
 // Allocate returns the Fake-IPv4 address for domain, allocating a new one or
-// evicting the least-recently-used entry if the pool is at capacity.
+// evicting the least-recently-used expired entry if the pool is at capacity.
 func (p *FakeIPPool) Allocate(domain string) (netip.Addr, error) {
 	norm := normalizeDomain(domain)
 	if norm == "" {
@@ -193,7 +196,9 @@ func (p *FakeIPPool) Allocate(domain string) (netip.Addr, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	expires := p.now().Add(time.Duration(p.ttl) * time.Second)
 	if elem, ok := p.byDomain[norm]; ok {
+		elem.Value.(*fakeIPEntry).expires = expires
 		p.lru.MoveToFront(elem)
 		return elem.Value.(*fakeIPEntry).ip, nil
 	}
@@ -206,6 +211,9 @@ func (p *FakeIPPool) Allocate(domain string) (netip.Addr, error) {
 	}
 	if !ip.IsValid() {
 		oldest := p.lru.Back()
+		for oldest != nil && p.now().Before(oldest.Value.(*fakeIPEntry).expires) {
+			oldest = oldest.Prev()
+		}
 		if oldest == nil {
 			return netip.Addr{}, errors.New("tun: fake-ip pool exhausted")
 		}
@@ -216,7 +224,7 @@ func (p *FakeIPPool) Allocate(domain string) (netip.Addr, error) {
 		ip = evicted.ip
 	}
 
-	entry := &fakeIPEntry{domain: norm, ip: ip}
+	entry := &fakeIPEntry{domain: norm, ip: ip, expires: expires}
 	elem := p.lru.PushFront(entry)
 	p.byDomain[norm] = elem
 	p.byIP[ip] = elem

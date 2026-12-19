@@ -72,6 +72,7 @@ type Runner struct {
 	started   bool
 	closed    bool
 	closeOnce sync.Once
+	loopErr   error
 }
 
 // NewRunner creates a new TUN Runner. Call Start to open the TUN device and begin forwarding.
@@ -293,6 +294,7 @@ func (r *Runner) readLoop(ctx context.Context) {
 		}
 		n, err := r.dev.Read(bufs, sizes, tunReadOffset)
 		if err != nil {
+			r.loopStopped("read", err)
 			return
 		}
 		for i := 0; i < n; i++ {
@@ -330,6 +332,7 @@ func (r *Runner) writeLoop(ctx context.Context) {
 	for {
 		pb := r.linkEP.ReadContext(ctx)
 		if pb == nil {
+			r.loopStopped("write", errors.New("link stopped"))
 			return
 		}
 		view := pb.ToView()
@@ -347,7 +350,19 @@ func (r *Runner) writeLoop(ctx context.Context) {
 
 		buf[0] = pktBuf
 		if _, err := r.dev.Write(buf, tunReadOffset); err != nil {
+			r.loopStopped("write", err)
 			return
 		}
 	}
 }
+
+func (r *Runner) loopStopped(worker string, cause error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed && r.loopErr == nil {
+		r.loopErr = fmt.Errorf("tun: %s loop stopped: %w", worker, cause)
+	}
+}
+
+// Err returns the first unexpected device failure, if any.
+func (r *Runner) Err() error { r.mu.Lock(); defer r.mu.Unlock(); return r.loopErr }
